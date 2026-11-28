@@ -1,0 +1,48 @@
+name: Native macOS read-only Skill proof
+
+on:
+  push:
+    branches: [codex/issue-613-native-macos-proof]
+
+permissions:
+  contents: read
+
+jobs:
+  readonly-skill:
+    name: Read-only User Skill binds through the native Client
+    runs-on: macos-15
+    timeout-minutes: 100
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      SELECTOR: local_runtime::session_runtime_manager::tests::configuration::session_creation::shared_skill_readonly::readonly_shared_user_package_binds_without_opening_cache
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: Establish the exact PR source revision
+        shell: bash
+        run: |
+          source=$(git rev-parse HEAD^)
+          test "$source" = '14993385a8dadd889132c487feb33e8b95373352'
+          test "$(git diff --name-only "$source" HEAD)" = '.github/workflows/macos-readonly-skill-proof.yml'
+          echo "PR #617 source: $source" >> "$GITHUB_STEP_SUMMARY"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+      - uses: ./.github/actions/libclang
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build and stage the native Client and test harness
+        run: >-
+          python3 test-support/prepare_native_tests.py --
+          cargo test -p rustx --lib --all-features --locked --no-run
+      - name: Run the exact bind regression
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p rustx --lib --all-features --locked "$SELECTOR" -- --exact --list | grep -Fx "$SELECTOR: test"
+          cargo test -p rustx --lib --all-features --locked "$SELECTOR" -- --exact --nocapture
