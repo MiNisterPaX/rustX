@@ -3335,6 +3335,7 @@ impl PhysicalError {
                 "User Skill exceeds a sync or cache bound; exclude it with .ignore"
             }
             ReadError::Unavailable => "physical operation unavailable",
+            ReadError::SkillCollectionUnavailable => "official User Skill collection unavailable",
             ReadError::Busy => "physical preparation budget is full",
         }
     }
@@ -3365,7 +3366,7 @@ fn read_error(kind: ReadError) -> io::Error {
         }
         ReadError::SearchBudgetExceeded => io::ErrorKind::QuotaExceeded,
         ReadError::Invalid | ReadError::SearchNeedsDirectory => io::ErrorKind::InvalidInput,
-        ReadError::Unavailable => io::ErrorKind::Other,
+        ReadError::Unavailable | ReadError::SkillCollectionUnavailable => io::ErrorKind::Other,
         ReadError::Busy => io::ErrorKind::ResourceBusy,
     };
     io::Error::new(error_kind, PhysicalError(kind))
@@ -3385,5 +3386,29 @@ impl Drop for LocalConnection {
     /// clean finish.
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod physical_error_tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_skill_collection_has_a_distinct_typed_diagnostic() {
+        let error = read_error(ReadError::SkillCollectionUnavailable);
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(
+            error.to_string(),
+            "official User Skill collection unavailable"
+        );
+        assert_eq!(
+            error
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<PhysicalError>()
+                .unwrap()
+                .0,
+            ReadError::SkillCollectionUnavailable
+        );
     }
 }
