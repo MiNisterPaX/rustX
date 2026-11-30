@@ -53,6 +53,8 @@ mod mutation;
 mod process;
 mod saves;
 mod search;
+mod skill_transfer;
+mod skills;
 mod terminal;
 mod tree;
 mod watch;
@@ -312,6 +314,7 @@ fn run(
             Capability::ManagedOutput,
             Capability::StdioMcp,
             Capability::ManagedPython,
+            Capability::UserSkills,
         ]),
         credential: bootstrap.credential,
     };
@@ -420,6 +423,10 @@ fn recover_pair(
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one Client binding and lane-recovery lifecycle"
+)]
 fn serve_session(
     mut pair: Pair,
     root: &PackageDirectory,
@@ -428,6 +435,7 @@ fn serve_session(
 ) -> Result<(), String> {
     let admission = pair.admission.clone();
     let saves = Arc::new(Mutex::new(saves::Saves::new(admission.clone())));
+    let skills = Arc::new(Mutex::new(skills::UserSkills::from_environment()));
     let operations = Arc::new(
         process::Operations::new(admission.clone()).map_err(|error| handshake_error(&error))?,
     );
@@ -443,9 +451,12 @@ fn serve_session(
                     mcp: mcp::Sessions::default(),
                     python: managed_python::Catalog::new(&admission.workspace),
                     changes: changes::Changes::default(),
+                    workspace_observation: changes::WorkspaceObservation::default(),
+                    skills: skills.clone(),
                     next_ticket: None,
                     mcp_environment: grants,
                 };
+                state.workspace_observation.poll(&operations);
                 let revocation = Arc::new(ClientRevocation::default());
                 let mut recovery_cutoff = None;
                 let mut watches = Arc::new(watch::Watches::new());
@@ -463,6 +474,7 @@ fn serve_session(
                         watches.clone(),
                         saves.clone(),
                         state.python.cleanup(),
+                        skills.clone(),
                         revocation.clone(),
                     );
                     let outcome = serve(
@@ -484,11 +496,19 @@ fn serve_session(
                     let cutoff = now + rustx_execution_protocol::DETACHED_CLIENT_RETENTION;
                     let control_end = control.stop();
                     pair.data.shutdown();
+                    // During terminal revocation the cleanup worker owns the
+                    // Skill registry. Re-pairing must not wait for its I/O.
                     if !revocation.started() {
                         if !watches.shutdown() {
                             break Err(String::from("unresolved watch cleanup"));
                         }
                         watches = Arc::new(watch::Watches::new());
+                        state
+                            .skills
+                            .lock()
+                            .expect("User Skills")
+                            .lane_lost()
+                            .map_err(|_| String::from("unresolved User Skill transfer cleanup"))?;
                     }
                     if control_end == ControlEnd::Revoked {
                         break Ok(());
@@ -518,6 +538,9 @@ fn serve_session(
     });
     // An unresolved worker is never reported as a clean exit.
     let operations_settled = operations.shutdown();
+    if !skills.lock().expect("User Skills").close() {
+        return Err(String::from("unresolved User Skill transfer cleanup"));
+    }
     if !saves.lock().expect("managed output").close() {
         return Err(String::from("unresolved managed output cleanup"));
     }
@@ -638,18 +661,21 @@ struct ClientControlWorker {
 
 /// One admitted instance's terminal cut survives authenticated re-pairing.
 #[derive(Default)]
-struct ClientRevocation(AtomicU8);
+struct ClientRevocation {
+    state: AtomicU8,
+    skills: Arc<skills::TerminalCleanup>,
+}
 
 impl ClientRevocation {
     const CLOSING: u8 = 1;
     const SETTLED: u8 = 2;
 
     fn started(&self) -> bool {
-        self.0.load(Ordering::Acquire) >= Self::CLOSING
+        self.state.load(Ordering::Acquire) >= Self::CLOSING
     }
 
     fn settled(&self) -> bool {
-        self.0.load(Ordering::Acquire) == Self::SETTLED
+        self.state.load(Ordering::Acquire) == Self::SETTLED
     }
 }
 
@@ -701,6 +727,8 @@ fn settle_revocation(
     watches: &watch::Watches,
     saves: &std::sync::Arc<std::sync::Mutex<saves::Saves>>,
     python: &managed_python::SourceCleanup,
+    skills: &Arc<Mutex<skills::UserSkills>>,
+    revocation: &ClientRevocation,
 ) -> bool {
     // Leave time in the Server's command budget for the physical receipt.
     let cutoff = std::time::Instant::now() + std::time::Duration::from_secs(4);
@@ -711,11 +739,16 @@ fn settle_revocation(
     let processes_settled = operations.finish_revocation(remaining);
     let python_settled = python.close();
     let saves_settled = saves::Saves::close_by(saves, cutoff);
-    let settled = watches_settled && processes_settled.is_ok() && python_settled && saves_settled;
+    let skills_settled = revocation.skills.close_by(skills.clone(), cutoff);
+    let settled = watches_settled
+        && processes_settled.is_ok()
+        && python_settled
+        && saves_settled
+        && skills_settled;
     #[cfg(target_os = "linux")]
     let settled =
         settled && rustx_process_supervisor::client_domain::release_staging(cutoff).is_ok();
-    settled
+    settled && Instant::now() < cutoff
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -727,6 +760,7 @@ fn client_control_worker(
     watches: std::sync::Arc<watch::Watches>,
     saves: std::sync::Arc<std::sync::Mutex<saves::Saves>>,
     python: managed_python::SourceCleanup,
+    skills: Arc<Mutex<skills::UserSkills>>,
     revocation: Arc<ClientRevocation>,
 ) -> ClientControlWorker {
     let worker_arbitration = arbitration.clone();
@@ -799,7 +833,7 @@ fn client_control_worker(
                     ControlRequest::Revoke => {
                         if !revocation.settled() {
                             revocation
-                                .0
+                                .state
                                 .store(ClientRevocation::CLOSING, Ordering::Release);
                             if !settle_revocation(
                                 &worker_arbitration,
@@ -807,11 +841,13 @@ fn client_control_worker(
                                 &watches,
                                 &saves,
                                 &python,
+                                &skills,
+                                &revocation,
                             ) {
                                 return ControlEnd::Detached;
                             }
                             revocation
-                                .0
+                                .state
                                 .store(ClientRevocation::SETTLED, Ordering::Release);
                         }
                         ControlReply::Revoked
@@ -956,6 +992,8 @@ struct DataState {
     mcp: mcp::Sessions,
     python: managed_python::Catalog,
     changes: changes::Changes,
+    workspace_observation: changes::WorkspaceObservation,
+    skills: Arc<Mutex<skills::UserSkills>>,
     next_ticket: Option<u64>,
     mcp_environment: mcp_environment::Grants,
 }
@@ -1021,6 +1059,35 @@ fn serve_requests(
         }
         let reply = match request {
             ClientRequest::Ping => ClientReply::Pong,
+            ClientRequest::UserSkills(request) => {
+                let inquiry = matches!(
+                    request,
+                    rustx_execution_protocol::skills::Request::Root { .. }
+                        | rustx_execution_protocol::skills::Request::RootIdentity
+                        | rustx_execution_protocol::skills::Request::Collection { .. }
+                        | rustx_execution_protocol::skills::Request::Packages { .. }
+                        | rustx_execution_protocol::skills::Request::Standalone { .. }
+                        | rustx_execution_protocol::skills::Request::Digest { .. }
+                );
+                let transfer = if inquiry {
+                    None
+                } else {
+                    operations.admit_auxiliary()
+                };
+                if inquiry || transfer.is_some() {
+                    // Release the registry before sending the data reply: control
+                    // teardown must never wait on a blocked transport write.
+                    state
+                        .skills
+                        .lock()
+                        .expect("User Skills")
+                        .reply(&request, arbitration)
+                } else {
+                    ClientReply::Error {
+                        kind: ReadError::Unavailable,
+                    }
+                }
+            }
             ClientRequest::WorkspacePythonStatus => {
                 ClientReply::WorkspacePythonStatus(operations.workspace_python_status())
             }
@@ -1196,7 +1263,13 @@ fn serve_requests(
                 },
             },
             ClientRequest::Watch(request) => {
-                ClientReply::Watch(watches.dispatch(root, workspace, request))
+                let mut reply = watches.dispatch(root, workspace, request);
+                if let rustx_execution_protocol::watch::WatchReply::Changed(change) = &mut reply
+                    && change.id.is_configuration()
+                {
+                    change.resync_required |= state.workspace_observation.poll(operations);
+                }
+                ClientReply::Watch(reply)
             }
             ClientRequest::ReadDirectory {
                 relative_path,
