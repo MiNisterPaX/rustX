@@ -2749,6 +2749,7 @@ mod tests {
         let watches = Arc::new(crate::watch::Watches::new());
         let saves = Arc::new(Mutex::new(crate::saves::Saves::new(ops.admission.clone())));
         let revocation = Arc::new(crate::ClientRevocation::default());
+        let skill_lane = Arc::new(crate::skill_worker::Lane::default());
         let worker = crate::client_control_worker(
             RecordChannel::unix(control),
             arbitration.clone(),
@@ -2757,6 +2758,7 @@ mod tests {
             watches.clone(),
             saves.clone(),
             python.cleanup(),
+            skill_lane.clone(),
             Arc::new(Mutex::new(crate::skills::UserSkills::from_home(None))),
             lane.clone(),
             revocation.clone(),
@@ -2774,6 +2776,7 @@ mod tests {
                     changes: crate::changes::Changes::default(),
                     workspace_observation: crate::changes::WorkspaceObservation::default(),
                     skills: Arc::new(Mutex::new(crate::skills::UserSkills::from_home(None))),
+                    skill_lane,
                     next_ticket: None,
                     mcp_environment: crate::mcp_environment::Grants::default(),
                     data_hold: Some((entered, held)),
@@ -2907,6 +2910,7 @@ mod tests {
                 operations.admission.clone(),
             ))),
             cleanup.clone(),
+            Arc::default(),
             Arc::new(Mutex::new(crate::skills::UserSkills::from_home(None))),
             Arc::default(),
             Arc::default(),
@@ -3026,6 +3030,7 @@ mod tests {
                 operations.admission.clone(),
             ))),
             crate::managed_python::SourceCleanup::default(),
+            Arc::default(),
             skills.clone(),
             Arc::default(),
             Arc::default(),
@@ -4453,6 +4458,7 @@ mod tests {
                 Arc::new(crate::watch::Watches::new()),
                 Arc::new(Mutex::new(crate::saves::Saves::new(ops.admission.clone()))),
                 crate::managed_python::SourceCleanup::default(),
+                Arc::default(),
                 Arc::new(Mutex::new(crate::skills::UserSkills::from_home(None))),
                 Arc::default(),
                 Arc::default(),
@@ -4624,6 +4630,7 @@ mod tests {
             Arc::new(crate::watch::Watches::new()),
             Arc::new(Mutex::new(crate::saves::Saves::new(ops.admission.clone()))),
             crate::managed_python::SourceCleanup::default(),
+            Arc::default(),
             Arc::new(Mutex::new(crate::skills::UserSkills::from_home(None))),
             Arc::default(),
             Arc::default(),
@@ -4756,6 +4763,7 @@ mod tests {
             Arc::new(crate::watch::Watches::new()),
             Arc::new(Mutex::new(crate::saves::Saves::new(ops.admission.clone()))),
             crate::managed_python::SourceCleanup::default(),
+            Arc::default(),
             Arc::new(Mutex::new(crate::skills::UserSkills::from_home(None))),
             Arc::default(),
             Arc::default(),
