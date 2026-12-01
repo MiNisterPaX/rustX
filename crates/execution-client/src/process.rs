@@ -2678,8 +2678,17 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)] // A real process group must settle while the data request is still held.
     fn lost_control_settles_stdio_mcp_without_waiting_for_blocked_data_dispatch() {
+        assert_lost_control_fences_stdio_mcp(false);
+    }
+
+    #[test]
+    fn lost_control_fences_blocked_skill_and_settles_stdio_mcp() {
+        assert_lost_control_fences_stdio_mcp(true);
+    }
+
+    #[allow(clippy::too_many_lines)] // Exercise both physical owners through one lost control lane.
+    fn assert_lost_control_fences_stdio_mcp(blocked_skill: bool) {
         use nix::sys::signal::kill;
         use nix::unistd::Pid;
         use rustx_execution_protocol::mcp::{Failure, Launch, Reply, Request};
@@ -2749,6 +2758,17 @@ mod tests {
         let watches = Arc::new(crate::watch::Watches::new());
         let saves = Arc::new(Mutex::new(crate::saves::Saves::new(ops.admission.clone())));
         let revocation = Arc::new(crate::ClientRevocation::default());
+        let skill_lane = Arc::new(crate::skill_worker::Lane::default());
+        let (entered, started) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let mut registry = crate::skills::UserSkills::from_home(Some(workspace.clone()));
+        let mut hold = Some((entered, held));
+        if blocked_skill {
+            let (entered, held) = hold.take().unwrap();
+            registry.hold_dispatch_for_test(entered, held);
+        }
+        let skills = Arc::new(Mutex::new(registry));
+        let skills_probe = skills.clone();
         let worker = crate::client_control_worker(
             RecordChannel::unix(control),
             arbitration.clone(),
@@ -2758,10 +2778,10 @@ mod tests {
             saves.clone(),
             python.cleanup(),
             lane.clone(),
+            skill_lane.clone(),
+            skills.clone(),
             revocation.clone(),
         );
-        let (entered, started) = std::sync::mpsc::channel();
-        let (release, held) = std::sync::mpsc::channel();
         let (complete, completed) = std::sync::mpsc::channel();
         let data_worker = std::thread::spawn({
             let ops = ops.clone();
@@ -2771,9 +2791,12 @@ mod tests {
                     mcp: sessions,
                     python,
                     changes: crate::changes::Changes::default(),
+                    workspace_observation: crate::changes::WorkspaceObservation::default(),
+                    skills,
+                    skill_lane,
                     next_ticket: None,
                     mcp_environment: crate::mcp_environment::Grants::default(),
-                    data_hold: Some((entered, held)),
+                    data_hold: hold,
                 };
                 let mut data = data;
                 let outcome = crate::serve(
@@ -2812,31 +2835,60 @@ mod tests {
             },
         )
         .unwrap();
-        write_record(&mut server_data, &ClientRequest::Ping).unwrap();
+        let request = if blocked_skill {
+            ClientRequest::UserSkills(rustx_execution_protocol::skills::Request::RootIdentity)
+        } else {
+            ClientRequest::Ping
+        };
+        write_record(&mut server_data, &request).unwrap();
         started.recv_timeout(Duration::from_secs(5)).unwrap();
         drop(server_control);
         let physically_settled = lane.settle_by(Instant::now() + Duration::from_secs(5));
         let gone_while_data_held = identities
             .iter()
             .all(|pid| kill(Pid::from_raw(*pid), None).is_err());
-        let data_still_held = matches!(
-            completed.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Empty)
+        let early_data = completed.recv_timeout(if blocked_skill {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_millis(20)
+        });
+        let data_retired = early_data.is_ok();
+        let skill_still_held = matches!(
+            skills_probe.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
         );
         let ordinary_loss = !ops.revoke.is_cancelled();
         release.send(()).unwrap();
-        let (data_failed, refused) = completed.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (data_failed, refused) = match early_data {
+            Ok(result) => result,
+            Err(_) => completed.recv_timeout(Duration::from_secs(5)).unwrap(),
+        };
         data_worker.join().unwrap();
         worker.stop();
         ops.shutdown().unwrap();
         assert!(
             physically_settled && gone_while_data_held,
-            "the admitted MCP process group must be killed and verified before data resumes"
+            "the admitted MCP process group must settle while Skill I/O is held"
         );
         assert!(
-            data_still_held && ordinary_loss,
-            "transport loss must not depend on data or terminal revoke"
+            ordinary_loss,
+            "ordinary lane loss must not revoke the Client"
         );
+        if blocked_skill {
+            assert!(
+                skill_still_held,
+                "the Skill worker must still hold its registry"
+            );
+            assert!(
+                data_retired,
+                "the data lane must retire before Skill I/O returns"
+            );
+        } else {
+            assert!(
+                !data_retired,
+                "the data request must remain physically held"
+            );
+        }
         assert!(data_failed);
         assert_eq!(refused, Reply::Failed(Failure::Unavailable));
     }
@@ -2906,6 +2958,8 @@ mod tests {
             cleanup.clone(),
             Arc::default(),
             Arc::default(),
+            Arc::new(Mutex::new(crate::skills::UserSkills::from_home(None))),
+            Arc::default(),
         );
         let respond = |server: &mut UnixStream, poll: ControlPoll, request| {
             let turn = ControlTurn {
@@ -2938,6 +2992,152 @@ mod tests {
         respond(&mut server, poll, None);
         assert!(worker.stop() == crate::ControlEnd::Revoked);
         assert!(cleanup.close());
+        operations.shutdown().unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Keep physical resources and the terminal receipt together.
+    fn revoke_releases_user_skill_resources_before_receipt() {
+        use rustx_execution_protocol::skills::{LeaseId, Request};
+        use rustx_execution_protocol::transport::{read_record, write_record};
+        use rustx_execution_protocol::{ControlPoll, ControlReply, ControlRequest, ControlTurn};
+        use rustx_execution_transport::RecordChannel;
+        use std::os::unix::net::UnixStream;
+
+        let home = tempfile::tempdir().unwrap();
+        let operations = Arc::new(Operations::new(admission(home.path())).unwrap());
+        let arbitration = Arc::new(crate::mutation::Arbitration::new());
+        let skills = Arc::new(Mutex::new(crate::skills::UserSkills::from_home(Some(
+            home.path().to_path_buf(),
+        ))));
+        let authority = "a".repeat(64);
+        let version = "e".repeat(64);
+        let mut active = skills.lock().unwrap();
+        for request in [
+            Request::BeginSync {
+                authority: authority.clone(),
+            },
+            Request::BeginPackage {
+                version: version.clone(),
+            },
+            Request::Publish,
+            Request::EndSync {
+                lease: Some(LeaseId::new_v4()),
+            },
+            Request::BeginSync {
+                authority: authority.clone(),
+            },
+            Request::BeginPackage {
+                version: "f".repeat(64),
+            },
+        ] {
+            active.dispatch(&request, &arbitration).unwrap();
+        }
+        let owner = home
+            .path()
+            .join("rustx/.agents/skills/.rustx-sync")
+            .join(authority);
+        let authority_lock = std::fs::File::open(owner.join(".lock")).unwrap();
+        let version_lease = std::fs::File::open(owner.join(&version).join(".lease")).unwrap();
+        for file in [&authority_lock, &version_lease] {
+            assert_eq!(
+                rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive),
+                Err(rustix::io::Errno::WOULDBLOCK)
+            );
+        }
+        let stage = std::fs::read_dir(&owner)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.is_dir()
+                    && path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".stage-")
+            })
+            .unwrap();
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let readable = RecordChannel::unix(server.try_clone().unwrap())
+            .shutdown_handle()
+            .unwrap();
+        let (data, _server_data) = UnixStream::pair().unwrap();
+        let worker = crate::client_control_worker(
+            RecordChannel::unix(client),
+            arbitration.clone(),
+            RecordChannel::unix(data).shutdown_handle().unwrap(),
+            operations.clone(),
+            Arc::new(crate::watch::Watches::new()),
+            Arc::new(Mutex::new(crate::saves::Saves::new(
+                operations.admission.clone(),
+            ))),
+            crate::managed_python::SourceCleanup::default(),
+            Arc::default(),
+            Arc::default(),
+            skills.clone(),
+            Arc::default(),
+        );
+        let respond = |server: &mut UnixStream, poll: ControlPoll, request| {
+            write_record(
+                server,
+                &ControlTurn {
+                    sequence: poll.sequence,
+                    health: poll.health,
+                    request,
+                },
+            )
+            .unwrap();
+        };
+        let poll = read_record(&mut server).unwrap();
+        respond(
+            &mut server,
+            poll,
+            Some(ControlRequest::Health { nonce: 7.into() }),
+        );
+        let poll: ControlPoll = read_record(&mut server).unwrap();
+        assert_eq!(
+            poll.receipt,
+            Some(ControlReply::Healthy { nonce: 7.into() })
+        );
+        respond(&mut server, poll, Some(ControlRequest::Revoke));
+        let wait = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        wait.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), operations.revoke.cancelled())
+                .await
+                .unwrap();
+        });
+        assert!(stage.is_dir());
+        assert!(
+            !readable.readable_now().unwrap(),
+            "an admitted skill operation still owns its guard"
+        );
+        drop(active);
+        let poll: ControlPoll = read_record(&mut server).unwrap();
+        assert_eq!(poll.receipt, Some(ControlReply::Revoked));
+        assert!(!stage.exists());
+        assert!(
+            owner.join(version).is_dir(),
+            "published content remains available"
+        );
+        for file in [&authority_lock, &version_lease] {
+            rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+        }
+        assert!(
+            skills
+                .lock()
+                .unwrap()
+                .dispatch(&Request::RootIdentity, &arbitration)
+                .is_err()
+        );
+        respond(&mut server, poll, None);
+        assert!(worker.stop() == crate::ControlEnd::Revoked);
         operations.shutdown().unwrap();
     }
 
@@ -4306,6 +4506,8 @@ mod tests {
                 crate::managed_python::SourceCleanup::default(),
                 Arc::default(),
                 Arc::default(),
+                Arc::new(Mutex::new(crate::skills::UserSkills::from_home(None))),
+                Arc::default(),
             );
             server
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -4476,6 +4678,8 @@ mod tests {
             crate::managed_python::SourceCleanup::default(),
             Arc::default(),
             Arc::default(),
+            Arc::new(Mutex::new(crate::skills::UserSkills::from_home(None))),
+            Arc::default(),
         );
         server
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -4606,6 +4810,8 @@ mod tests {
             Arc::new(Mutex::new(crate::saves::Saves::new(ops.admission.clone()))),
             crate::managed_python::SourceCleanup::default(),
             Arc::default(),
+            Arc::default(),
+            Arc::new(Mutex::new(crate::skills::UserSkills::from_home(None))),
             Arc::default(),
         );
         control_server

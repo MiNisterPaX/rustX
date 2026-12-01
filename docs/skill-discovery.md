@@ -10,8 +10,10 @@ It stops traversal at a `SKILL.md`. Standalone Markdown files with Skill
 frontmatter are discovered directly in each collection root. Nested directories
 are searched for `SKILL.md` packages, not standalone Markdown files.
 
-Directory and file symlinks can point outside the Skill collection. For a
-bound Workspace, the Client resolves the link target under the admitted
+Collection directory aliases and instruction-file aliases can point outside
+the Skill collection. Copying global User packages follows the attachment
+rules below.
+For a bound Workspace, the Client resolves the link target under the admitted
 Workspace and offers its real path to ordinary Read and Bash. It observes
 both the authored link and its resolved target. Broken links, external
 Workspace targets and directory cycles are skipped. Unbound discovery
@@ -94,6 +96,14 @@ a fresh collection probe. A candidate on another filesystem must be copied
 unless its identity can be established locally. Standalone root Markdown files
 are checked individually using bounded, no-follow metadata inquiries. These
 checks permit read-only shared roots and collections where sharing is proved.
+A local Unix endpoint can prove an entirely read-only shared root using opened
+identities in the same kernel. WSS always requires the fresh challenge proof,
+including on network loopback; path strings and cross-machine device/inode
+numbers cannot establish sharing. A wholly read-only WSS User root where a
+fresh root challenge cannot be created and the Client cache cannot be written
+is unsupported. Bind fails with a diagnostic requiring a writable Client cache
+or trusted strong sharing proof. A read-only Host root remains usable with a
+different, writable Client cache.
 Configured HOME and `rustx` aliases resolve to Client-readable physical paths.
 Equal path strings alone are insufficient. Discarding a Client never removes
 the standing User root.
@@ -128,27 +138,88 @@ package copy. The Host checks the marker revision captured with the metadata
 before reusing or publishing content. An intervening save during transfer
 restarts discovery. Final configuration verification compares the captured
 revision without transferring files.
-Copies stream regular files and directories with a 512 MiB per-package and
-1 GiB per-bind payload cap. The bind counts bytes sent before a retry.
-Executable files remain executable.
-When `SKILL.md` is at the collection root, the copy excludes rustX's reserved
-cache, cache lock, and identity probe directory.
-A collection-level link to a package directory is resolved and pinned; links
-inside a package and special files are refused. Neither hardlinks nor writable
-bind mounts are used. A User can exclude a
-legitimately oversized package by adding its path to the User collection's
-`.ignore` file; the same discovery ignore rules then omit it from both sync
-and the catalog. Standalone root Markdown Skills that require transfer are
+Cold eager synchronization admits regular files and directories under these
+limits:
+
+- **16,384 entries per package.** Every copied file and directory counts,
+  including `SKILL.md`. The package root itself sits outside this count.
+- **128 components and 4,096 UTF-8 bytes per package-relative path.** The file
+  or directory name at the end of the path counts as one component.
+- **512 MiB of payload per package and 1 GiB per bind.** The bind counts bytes
+  sent before a retry.
+
+Executable files remain executable. When `SKILL.md` is at the collection root,
+the copy excludes rustX's reserved cache, cache lock, and identity probe
+entries from its traversal.
+
+Exceeding a cold-copy structural limit fails the eager bind before catalog
+publication. The diagnostic identifies the affected Skill and the limit. For a
+named package, add its collection-relative path to
+`~/rustx/.agents/skills/.ignore` on the Host and bind again. An excluded package
+is omitted from synchronization and from the catalog.
+
+For an oversized collection-root `SKILL.md` package, move the marker and its
+attachments into a named package directory, then exclude that directory in
+the Host collection's `.ignore` file. You can also remove the oversized package
+from the collection. The bounded discovery scan counts root entries before
+applying ignore patterns. Moving the attachments out of the collection root
+lets discovery reach the named sibling Skills on the next bind.
+
+The link layout contract distinguishes metadata discovery from cold copying:
+
+| Layout | Contract |
+| --- | --- |
+| Collection or package-directory alias | Resolve and pin its selected directory. The selected `SKILL.md` must be regular. |
+| Standalone instruction-file alias at the collection root | Resolve and copy that one regular file. |
+| Symlink or other nonregular package `SKILL.md` | Keep a diagnostic at the offered path and discover the target's valid definition independently. |
+| Attachment symlink, including a link to an in-package file | Fail the cold bind with the attachment's package-relative path and repair or `.ignore` guidance. |
+| Attachment special file, including a FIFO or socket | Unsupported during a cold copy, with the same explicit failure. |
+
+A verified shared view retains the package's native attachment layout without
+walking it. A matching cached marker also skips attachment traversal, including
+if the Host has since added a link. Cold copies stream file contents into the
+private cache. Replace unsupported attachments or exclude the whole package
+with `.ignore`. Standalone root Markdown Skills that require transfer are
 copied as individual files.
 
 File tools deny writes into the official User Skill tree, whether it is the
 shared standing root or the synced cache. Bash can still modify a shared
 standing root; this residual risk is accepted. The Client cache is not a
 second authoring authority. Unknown transfer outcomes are not retried as
-ordinary failures. Synchronization uses bounded data records while health,
-cancel and revoke use the independent control lane. Each exchange has its own
-deadline; a healthy transfer can continue making progress beyond the inquiry
-and admission budget.
+ordinary failures. User Skill transfer uses at most 512 KiB of raw bytes per
+ordered, acknowledged chunk. This Skill-only limit leaves the generic raw chunk
+limit at 64 KiB and the encoded frame cap at 1 MiB. Directory and complete
+small-file entries share one ordered acknowledgment per batch. Each batch
+allows up to 128 entries, 32 KiB of relative path names, and 512 KiB of decoded
+file payload. The Client stages entries privately and checks the grant between
+entries. A failed batch application blocks publication of its incomplete
+package until cleanup. Health, cancel and revoke use the independent control
+lane. Each exchange has at most
+its 30-second wire deadline, clipped to the same absolute eager cutoff. One 120-second budget
+covers waiting for the single flight, Host marker capture and hashing, cache
+hit revalidation, authoritative transfer/retain/publication and User catalog
+readiness. The budget starts before eager User capture and is not renewed by
+chunks, heartbeats, progress, retries or later packages. Workspace discovery's
+own shorter inquiry limit is also clipped to that cutoff before the combined
+catalog can return. Background workspace fingerprints neither consume nor
+extend this ready-time budget.
+
+Only the elected flight starts a physical worker. At the cutoff, the readiness
+caller reports `TimedOut` before stateful Client work or `WriteOutcomeUnknown`
+when an admitted mutation remains unresolved. Caller cancellation preserves
+`WriteOutcomeUnknown` for the same unsettled work. The caller accepts results
+within its deadline, and the registry retains ownership until physical
+settlement. Mutation admission and terminal-state checks use the same flight
+lock.
+Expiry during an unresolved transfer detaches the exact authenticated pair.
+The Client can release its cache lock while the Host worker still owns its
+remaining work. Same-instance recovery remains available. Acknowledged cache
+contention counts as ordinary waiting and can end with `TimedOut` or
+`Interrupted`.
+
+The real-Client cold/hit measurement is separate from background fingerprint
+and discovery-only benchmarks. Its scenario, exact timing boundary and raw
+repeated results are recorded in [the eager bind evidence](skill-discovery/eager-bind.md).
 
 Losing the data connection releases the synchronization lock and discards
 the unpublished stage and provisional pins. Completed catalog leases survive
