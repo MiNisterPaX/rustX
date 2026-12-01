@@ -425,7 +425,7 @@ fn recover_pair(
 
 #[allow(
     clippy::too_many_lines,
-    reason = "one Client binding and lane-recovery lifecycle"
+    reason = "one Client binding, MCP ownership, and lane-recovery lifecycle"
 )]
 fn serve_session(
     mut pair: Pair,
@@ -454,6 +454,8 @@ fn serve_session(
                     skills: skills::UserSkills::from_environment(),
                     next_ticket: None,
                     mcp_environment: grants,
+                    #[cfg(test)]
+                    data_hold: None,
                 };
                 state.workspace_observation.poll(&operations);
                 let revocation = Arc::new(ClientRevocation::default());
@@ -461,6 +463,7 @@ fn serve_session(
                 let mut watches = Arc::new(watch::Watches::new());
                 loop {
                     let arbitration = Arc::new(mutation::Arbitration::new());
+                    let mcp_lane = state.mcp.bind_lane(operations.auxiliary_signal());
                     let shutdown = pair
                         .data
                         .shutdown_handle()
@@ -473,6 +476,7 @@ fn serve_session(
                         watches.clone(),
                         saves.clone(),
                         state.python.cleanup(),
+                        mcp_lane.clone(),
                         revocation.clone(),
                     );
                     let outcome = serve(
@@ -489,11 +493,15 @@ fn serve_session(
                     // A detached data lane may reconnect for other Client
                     // operations, but each stdio MCP group belongs to the
                     // disconnected transport and must stop immediately.
-                    state.mcp.cancel_all();
+                    arbitration.request_revoke();
+                    mcp_lane.cancel();
                     let now = Instant::now();
                     let cutoff = now + rustx_execution_protocol::DETACHED_CLIENT_RETENTION;
                     let control_end = control.stop();
                     pair.data.shutdown();
+                    if !mcp_lane.settle_by(cutoff) {
+                        break Err(String::from("unresolved stdio MCP cleanup"));
+                    }
                     if !revocation.started() {
                         if !watches.shutdown() {
                             break Err(String::from("unresolved watch cleanup"));
@@ -690,12 +698,16 @@ impl ClientControlWorker {
 struct LaneFence {
     arbitration: std::sync::Arc<mutation::Arbitration>,
     data_shutdown: rustx_execution_transport::ChannelShutdown,
+    mcp_lane: Arc<mcp::Lane>,
 }
 
 impl Drop for LaneFence {
     fn drop(&mut self) {
-        self.arbitration.revoke();
+        self.arbitration.request_revoke();
+        self.mcp_lane.cancel();
         self.data_shutdown.shutdown();
+        // The counted process owner records settlement asynchronously;
+        // recovery verifies it without blocking this disconnect fence.
     }
 }
 
@@ -718,14 +730,19 @@ fn settle_revocation(
 ) -> bool {
     // Leave time in the Server's command budget for the physical receipt.
     let cutoff = std::time::Instant::now() + std::time::Duration::from_secs(4);
-    arbitration.revoke();
+    arbitration.request_revoke();
     operations.revoke();
+    let grants_settled = arbitration.revoke_by(cutoff);
     let watches_settled = watches.shutdown();
     let remaining = cutoff.saturating_duration_since(std::time::Instant::now());
     let processes_settled = operations.finish_revocation(remaining);
     let python_settled = python.close();
     let saves_settled = saves::Saves::close_by(saves, cutoff);
-    let settled = watches_settled && processes_settled.is_ok() && python_settled && saves_settled;
+    let settled = grants_settled
+        && watches_settled
+        && processes_settled.is_ok()
+        && python_settled
+        && saves_settled;
     #[cfg(target_os = "linux")]
     let settled =
         settled && rustx_process_supervisor::client_domain::release_staging(cutoff).is_ok();
@@ -741,6 +758,7 @@ fn client_control_worker(
     watches: std::sync::Arc<watch::Watches>,
     saves: std::sync::Arc<std::sync::Mutex<saves::Saves>>,
     python: managed_python::SourceCleanup,
+    mcp_lane: Arc<mcp::Lane>,
     revocation: Arc<ClientRevocation>,
 ) -> ClientControlWorker {
     let worker_arbitration = arbitration.clone();
@@ -755,6 +773,7 @@ fn client_control_worker(
             let _fence = LaneFence {
                 arbitration: worker_arbitration.clone(),
                 data_shutdown,
+                mcp_lane,
             };
             let mut sequence = 1_u64;
             let mut receipt: Option<ControlReply> = None;
@@ -974,6 +993,8 @@ struct DataState {
     skills: skills::UserSkills,
     next_ticket: Option<u64>,
     mcp_environment: mcp_environment::Grants,
+    #[cfg(test)]
+    data_hold: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
 }
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)] // One typed data lane.
@@ -1026,6 +1047,11 @@ fn serve_requests(
 ) -> io::Result<()> {
     loop {
         let request = channel.receive::<ClientRequest>(None)?;
+        #[cfg(test)]
+        if let Some((entered, release)) = state.data_hold.take() {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         if revocation.started() {
             channel.send(
                 &encode_record(&ClientReply::Error {

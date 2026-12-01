@@ -37,17 +37,33 @@ use rustx_execution_protocol::{
 pub(crate) struct Arbitration {
     /// Live ticket cells by ticket number.
     cells: Mutex<std::collections::BTreeMap<u64, std::sync::Arc<TicketCell>>>,
-    /// The publish/revoke grant: the publish gate holds a read guard
-    /// exactly across the one crossing syscall, so a `Revoke` — which
-    /// takes the write guard — cannot complete until every admitted
-    /// crossing has physically finished. Once set, no later gate or
-    /// commit grant is admitted.
-    revoked: std::sync::RwLock<bool>,
+    /// Admission is fenced under a short lock; counted crossing owners
+    /// keep physical settlement separate from a nonblocking disconnect.
+    grants: Mutex<GrantState>,
+    grant_idle: std::sync::Condvar,
     /// Wakes the control worker when a crossing is queued or the worker
     /// should stop.
     wake: std::sync::Condvar,
     /// The worker stop flag — set once on teardown, polled per turn.
     stopped: Mutex<bool>,
+}
+
+#[derive(Default)]
+struct GrantState {
+    revoked: bool,
+    active: usize,
+}
+
+struct Grant<'a>(&'a Arbitration);
+
+impl Drop for Grant<'_> {
+    fn drop(&mut self) {
+        let mut grants = self.0.grants.lock().expect("revoke grant");
+        grants.active -= 1;
+        if grants.active == 0 {
+            self.0.grant_idle.notify_all();
+        }
+    }
 }
 
 /// The one lockable state a `CancelMutation` arbitrates against.
@@ -89,7 +105,8 @@ impl Arbitration {
     pub(crate) fn new() -> Self {
         Self {
             cells: Mutex::new(std::collections::BTreeMap::new()),
-            revoked: std::sync::RwLock::new(false),
+            grants: Mutex::new(GrantState::default()),
+            grant_idle: std::sync::Condvar::new(),
             wake: std::sync::Condvar::new(),
             stopped: Mutex::new(false),
         }
@@ -101,7 +118,7 @@ impl Arbitration {
     /// registered; one racing the check is harmless — the gate still
     /// fences it.
     fn prepared(&self, ticket: DecimalU64) {
-        if *self.revoked.read().expect("revoke grant") {
+        if self.is_revoked() {
             return;
         }
         self.cells.lock().expect("arbitration cells").insert(
@@ -116,7 +133,7 @@ impl Arbitration {
     /// cell for the later publish gate. `None` means the ticket is
     /// unknown or the control lane already fenced all commits.
     fn begin_commit(&self, ticket: DecimalU64) -> Option<std::sync::Arc<TicketCell>> {
-        if *self.revoked.read().expect("revoke grant") {
+        if self.is_revoked() {
             return None;
         }
         let cell = self
@@ -158,9 +175,11 @@ impl Arbitration {
         cell: &TicketCell,
         cross: &mut dyn FnMut() -> std::io::Result<()>,
     ) -> PublishGate {
-        let grant = self.revoked.read().expect("revoke grant");
+        let Some(grant) = self.grant() else {
+            return PublishGate::Cancelled;
+        };
         let mut state = cell.state.lock().expect("ticket cell");
-        if matches!(*state, TicketState::Cancelled) || *grant {
+        if matches!(*state, TicketState::Cancelled) {
             return PublishGate::Cancelled;
         }
         match cross() {
@@ -197,24 +216,50 @@ impl Arbitration {
         }
     }
 
-    /// Fences all new commit grants — the control lane's `Revoke`.
-    ///
-    /// The write grant drains every in-flight publish gate first: the
-    /// call may wait for a crossing kernel call already admitted —
-    /// never for staging or verification, which run outside the grant —
-    /// so a returned `Revoked` acknowledgement means no publish crossing
-    /// can still complete and no later crossing can ever start.
-    pub(crate) fn revoke(&self) {
-        *self.revoked.write().expect("revoke grant") = true;
+    /// Fence admission without waiting for an already admitted kernel crossing.
+    pub(crate) fn request_revoke(&self) {
+        self.grants.lock().expect("revoke grant").revoked = true;
     }
 
-    /// Whether the control lane's `Revoke` already fenced this
-    /// arbitration — the data lane uses it to answer a live ticket's
-    /// commit honestly: a fenced commit is cancelled, not malformed. A
-    /// `Revoke` queued behind an in-flight crossing makes this check
-    /// wait it out, so it never answers ahead of the acknowledgement.
+    /// A terminal receipt additionally requires every admitted crossing to drain.
+    pub(crate) fn revoke_by(&self, cutoff: std::time::Instant) -> bool {
+        let mut grants = self.grants.lock().expect("revoke grant");
+        grants.revoked = true;
+        loop {
+            let now = std::time::Instant::now();
+            if now >= cutoff {
+                return false;
+            }
+            if grants.active == 0 {
+                return true;
+            }
+            (grants, _) = self
+                .grant_idle
+                .wait_timeout(grants, cutoff - now)
+                .expect("revoke grant");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn revoke(&self) {
+        let mut grants = self.grants.lock().expect("revoke grant");
+        grants.revoked = true;
+        while grants.active > 0 {
+            grants = self.grant_idle.wait(grants).expect("revoke grant");
+        }
+    }
+
     pub(crate) fn is_revoked(&self) -> bool {
-        *self.revoked.read().expect("revoke grant")
+        self.grants.lock().expect("revoke grant").revoked
+    }
+
+    fn grant(&self) -> Option<Grant<'_>> {
+        let mut grants = self.grants.lock().expect("revoke grant");
+        if grants.revoked {
+            return None;
+        }
+        grants.active += 1;
+        Some(Grant(self))
     }
 
     pub(crate) fn check_grant(&self) -> std::io::Result<()> {
@@ -225,13 +270,12 @@ impl Arbitration {
         &self,
         crossing: impl FnOnce() -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        let grant = self.revoked.read().expect("revoke grant");
-        if *grant {
-            return Err(std::io::Error::new(
+        let _grant = self.grant().ok_or_else(|| {
+            std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "execution grant revoked",
-            ));
-        }
+            )
+        })?;
         crossing()
     }
 
@@ -375,8 +419,7 @@ impl FileWritePolicy {
                 // ancestor of the other even when the collection is absent.
                 if (protected_stat.st_dev, protected_stat.st_ino)
                     == (target_stat.st_dev, target_stat.st_ino)
-                    && (protected_tail.starts_with(&target_tail)
-                        || target_tail.starts_with(protected_tail))
+                    && missing_tails_overlap(protected_tail, &target_tail)
                 {
                     return Ok(false);
                 }
@@ -399,6 +442,12 @@ impl FileWritePolicy {
                     {
                         return Ok(false);
                     }
+                    if !require_mount_separation(&resolved, &descriptor, parent, mounts_separate)? {
+                        return Ok(false);
+                    }
+                    directory
+                        .verify()
+                        .map_err(|_| ReadError::SkillCollectionUnavailable)?;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                     if !separated_from_unreadable_collection(
@@ -420,6 +469,93 @@ impl FileWritePolicy {
         }
         Ok(true)
     }
+}
+
+fn missing_tails_overlap(protected: &Path, target: &Path) -> bool {
+    #[cfg(not(target_os = "macos"))]
+    {
+        protected.starts_with(target) || target.starts_with(protected)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_missing_tails_overlap(protected, target)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_missing_tails_overlap(protected: &Path, target: &Path) -> bool {
+    use unicode_normalization::UnicodeNormalization as _;
+
+    // APFS compares canonical normalization variants and (by default) case.
+    // Use canonical caseless matching, plus HFS+'s legacy ignorable characters:
+    // https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/APFS_Guide/FAQ/FAQ.html
+    // https://github.com/apple-oss-distributions/hfs/blob/main/core/UCStringCompareData.h
+    // This reservation is conservative across volume variants/Unicode versions;
+    // it does not claim filesystem identity or apply compatibility normalization.
+    let fold = |name: &str| -> String {
+        let decomposed: String = name
+            .nfd()
+            .filter(|character| {
+                !matches!(
+                    character,
+                    '\u{200c}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{206a}'..='\u{206f}'
+                        | '\u{feff}'
+                )
+            })
+            .collect();
+        unicase::UniCase::unicode(decomposed)
+            .to_folded_case()
+            .nfd()
+            .collect()
+    };
+    protected
+        .components()
+        .zip(target.components())
+        .all(
+            |(a, b)| match (a.as_os_str().to_str(), b.as_os_str().to_str()) {
+                (Some(a), Some(b)) => fold(a) == fold(b),
+                // APFS requires valid UTF-8. An unrepresentable component does not
+                // provide evidence that a missing reserved path is separate.
+                _ => true,
+            },
+        )
+}
+
+fn mounts_separate(
+    #[cfg_attr(target_os = "linux", allow(unused_variables))] path: &Path,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] protected_file: &std::fs::File,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] target: &PackageDirectory,
+) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let target = std::fs::File::from(target.descriptor().try_clone().ok()?);
+        rustx_confined_fs::NestedMounts::separates_directories(protected_file, &target)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        rustx_confined_fs::NestedMounts::inspect(path)
+            .map(|mounts| mounts.has_no_mount_below(path))
+            .filter(|separate| *separate)
+    }
+}
+
+/// Descriptor ancestry covers writes in the same mount. A nested mount in
+/// the collection or a separate view of its filesystem can obscure that
+/// ancestry, so those cases need more evidence before a write can proceed.
+fn require_mount_separation(
+    protected: &Path,
+    protected_file: &std::fs::File,
+    target: &PackageDirectory,
+    inspect_mounts: impl FnOnce(&Path, &std::fs::File, &PackageDirectory) -> Option<bool>,
+) -> Result<bool, ReadError> {
+    let separate = inspect_mounts(protected, protected_file, target)
+        .ok_or(ReadError::SkillCollectionUnavailable)?;
+    target
+        .verify()
+        .map_err(|_| ReadError::SkillCollectionUnavailable)?;
+    Ok(separate)
 }
 
 /// A positively identified regular file at the collection leaf has no
@@ -460,10 +596,8 @@ fn separated_from_regular_collection(
     Ok(true)
 }
 
-/// Prove separation from a known but unreadable collection. A mount on the
-/// target path could expose a descendant without retaining the collection in
-/// its descriptor ancestry, so Linux requires the target to remain on the
-/// namespace root mount. Missing mount evidence fails closed.
+/// Pin a known but unreadable collection with an `O_PATH` descriptor on Linux.
+/// Only a target physically within the Workspace may use this proof.
 #[cfg(target_os = "linux")]
 fn separated_from_unreadable_collection(
     workspace: &Path,
@@ -476,10 +610,7 @@ fn separated_from_unreadable_collection(
         absolute,
         protected,
         target,
-        |path| {
-            rustx_confined_fs::NestedMounts::inspect(path)
-                .map(|mounts| mounts.has_no_mount_below(path))
-        },
+        mounts_separate,
     )
 }
 
@@ -489,9 +620,9 @@ fn separated_from_unreadable_collection_with_mounts(
     absolute: &Path,
     protected: &Path,
     target: &PackageDirectory,
-    inspect_mounts: impl FnOnce(&Path) -> Option<bool>,
+    inspect_mounts: impl FnOnce(&Path, &std::fs::File, &PackageDirectory) -> Option<bool>,
 ) -> Result<bool, ReadError> {
-    use rustix::fs::{AtFlags, Mode, OFlags, StatxFlags, fstat, openat, statx};
+    use rustix::fs::{AtFlags, Mode, OFlags, fstat, openat};
 
     if !absolute.starts_with(workspace) {
         return Err(ReadError::SkillCollectionUnavailable);
@@ -546,26 +677,8 @@ fn separated_from_unreadable_collection_with_mounts(
     {
         return Err(ReadError::SkillCollectionUnavailable);
     }
-    let root = PackageDirectory::open(Path::new("/"))
-        .map_err(|_| ReadError::SkillCollectionUnavailable)?;
-    let mount = |directory: &PackageDirectory| {
-        let stamp = statx(
-            directory.descriptor(),
-            "",
-            AtFlags::EMPTY_PATH,
-            StatxFlags::MNT_ID,
-        )
-        .map_err(|_| ReadError::SkillCollectionUnavailable)?;
-        if stamp.stx_mask & StatxFlags::MNT_ID.bits() == 0 {
-            return Err(ReadError::SkillCollectionUnavailable);
-        }
-        Ok(stamp.stx_mnt_id)
-    };
-    if mount(target)? != mount(&root)? {
-        return Err(ReadError::SkillCollectionUnavailable);
-    }
-    if inspect_mounts(protected) != Some(true) {
-        return Err(ReadError::SkillCollectionUnavailable);
+    if !require_mount_separation(protected, &protected_file, target, inspect_mounts)? {
+        return Ok(false);
     }
     let after = rustix::fs::statat(
         protected_parent.descriptor(),
@@ -577,9 +690,6 @@ fn separated_from_unreadable_collection_with_mounts(
         return Err(ReadError::SkillCollectionUnavailable);
     }
     protected_parent
-        .verify()
-        .map_err(|_| ReadError::SkillCollectionUnavailable)?;
-    target
         .verify()
         .map_err(|_| ReadError::SkillCollectionUnavailable)?;
     workspace_dir
@@ -1121,6 +1231,104 @@ mod tests {
     }
 
     #[test]
+    fn macos_missing_tail_comparison_reserves_canonical_caseless_aliases() {
+        for (protected, target) in [
+            ("rustx/.agents/skills", "RustX"),
+            ("rustx/.agents/skills", "RUSTX/.AGENTS/SKILLS/pkg/SKILL.md"),
+            ("rustx/.agents/skills", "ruſtx/.agents/skills"),
+            ("rustx/.agents/skills", "rustx/.agents/s\u{212a}ills"),
+            ("café/.agents/skills", "CAFE\u{301}/.agents/skills"),
+            ("cafe\u{301}/.agents/skills", "CAFÉ/.agents/skills/pkg"),
+            ("Straße/.agents/skills", "STRASSE/.agents/skills"),
+        ] {
+            assert!(
+                macos_missing_tails_overlap(Path::new(protected), Path::new(target)),
+                "{protected:?} must reserve {target:?}"
+            );
+        }
+        // HFS+ ignores this exact legacy set even though some APFS variants
+        // distinguish these names. Reserve the aliases on either volume.
+        for character in ('\u{200c}'..='\u{200f}')
+            .chain('\u{202a}'..='\u{202e}')
+            .chain('\u{206a}'..='\u{206f}')
+            .chain(std::iter::once('\u{feff}'))
+        {
+            assert!(macos_missing_tails_overlap(
+                Path::new("rustx/.agents/skills"),
+                Path::new(&format!("ru{character}stx/.agents/skills")),
+            ));
+        }
+    }
+
+    #[test]
+    fn macos_missing_tail_comparison_separates_unrelated_unicode_names() {
+        for target in [
+            "引言.md",
+            "café.md",
+            "📄.md",
+            "rustx/引言.md",
+            "rustx/.agents/笔记.md",
+            "RUSTX/.agents/skills-backup/引言.md",
+            "rustx/.agents/skílls",
+            "ｒｕｓｔｘ/.agents/skills",
+        ] {
+            assert!(
+                !macos_missing_tails_overlap(Path::new("rustx/.agents/skills"), Path::new(target)),
+                "{target:?} is separate from the missing collection"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn alternate_case_cannot_claim_missing_official_skill_paths() {
+        let (dir, root) = fixture();
+        let base = dir.path().canonicalize().unwrap();
+        let policy = FileWritePolicy {
+            workspace: base.clone(),
+            protected_roots: vec![base.join("rustx/.agents/skills")],
+        };
+        let mut writes = Writes::new(std::sync::Arc::new(Arbitration::new()), Some(policy));
+        for path in [
+            "RustX",
+            "rustx/.AGENTS/SKILLS",
+            "RUSTX/.agents/SKILLS/pkg/SKILL.md",
+            "ruſtx/.agents/skills",
+            "rustx/.agents/s\u{212a}ills",
+            "ru\u{200d}stx/.agents/skills",
+        ] {
+            assert_eq!(
+                writes.prepare(
+                    &root,
+                    Path::new(path),
+                    &WriteExpectation::Absent,
+                    &encode(b"blocked"),
+                ),
+                ClientReply::Error {
+                    kind: ReadError::Denied,
+                },
+            );
+        }
+        for path in [
+            "引言.md",
+            "café.md",
+            "📄.md",
+            "rustx/引言.md",
+            "RUSTX/.agents/skills-backup/guide.md",
+        ] {
+            assert!(matches!(
+                writes.prepare(
+                    &root,
+                    Path::new(path),
+                    &WriteExpectation::Absent,
+                    &encode(b"allowed"),
+                ),
+                ClientReply::WritePrepared { .. }
+            ));
+        }
+    }
+
+    #[test]
     fn aliased_official_collection_is_protected_at_its_physical_location() {
         let (dir, _root) = fixture();
         let base = dir.path().canonicalize().unwrap();
@@ -1342,7 +1550,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn inaccessible_ancestor_and_target_mount_uncertainty_report_collection_failure() {
+    fn inaccessible_ancestor_and_target_outside_workspace_report_collection_failure() {
         let (dir, _) = fixture();
         let base = dir.path().canonicalize().unwrap();
         let workspace_path = base.join("workspace");
@@ -1383,7 +1591,7 @@ mod tests {
 
         let _guard = RestorePermissions::deny(&protected);
         let policy = FileWritePolicy {
-            workspace: PathBuf::from("/"),
+            workspace: workspace_path,
             protected_roots: vec![protected],
         };
         let proc = PackageDirectory::open(Path::new("/proc")).unwrap();
@@ -1400,7 +1608,137 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn unreadable_collection_requires_complete_mount_inventory_without_nested_mounts() {
+    #[ignore = "requires Linux unshare, mount, and unprivileged user namespaces"]
+    fn mounted_workspaces_with_read_only_skill_assets_allow_ordinary_mutations() {
+        const CHILD: &str = "RUSTX_MOUNT_SEPARATION_TEST_ROOT";
+        let Some(base) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let root = tempfile::tempdir().unwrap();
+            let base = root.path().canonicalize().unwrap();
+            for name in [
+                "backing-workspace",
+                "workspace",
+                "separate-workspace",
+                "assets",
+                "skills/package/assets",
+                "skills/package/data",
+            ] {
+                fs::create_dir_all(base.join(name)).unwrap();
+            }
+            fs::write(base.join("assets/reference.txt"), b"protected").unwrap();
+            let result = std::process::Command::new("unshare")
+                .args(["-Urm", "--propagation", "private", "--", "sh", "-ec"])
+                .arg(r#"
+                    mount --bind "$1/backing-workspace" "$1/workspace"
+                    mount -t tmpfs -o size=1m tmpfs "$1/separate-workspace"
+                    mount --bind "$1/assets" "$1/skills/package/assets"
+                    mount -o remount,bind,ro "$1/skills/package/assets"
+                    mount -t tmpfs -o ro,size=1m tmpfs "$1/skills/package/data"
+                    exec "$2" --exact mutation::tests::mounted_workspaces_with_read_only_skill_assets_allow_ordinary_mutations --ignored --nocapture
+                "#)
+                .arg("mount-separation-test")
+                .arg(&base)
+                .arg(std::env::current_exe().unwrap())
+                .env(CHILD, &base)
+                .output().unwrap();
+            assert!(
+                result.status.success(),
+                "namespace test failed: {}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        };
+        let protected = base.join("skills");
+        for name in ["workspace", "separate-workspace"] {
+            let workspace_path = base.join(name);
+            let workspace = PackageDirectory::open(&workspace_path).unwrap();
+            let policy = FileWritePolicy {
+                workspace: workspace_path.clone(),
+                protected_roots: vec![protected.clone()],
+            };
+            let mut writes = Writes::new(std::sync::Arc::new(Arbitration::new()), Some(policy));
+            assert_ordinary_write_and_edit(&mut writes, &workspace, &workspace_path);
+            assert_eq!(
+                writes.prepare(
+                    &workspace,
+                    &protected.join("package/assets/reference.txt"),
+                    &WriteExpectation::Current,
+                    &encode(b"unchanged")
+                ),
+                ClientReply::Error {
+                    kind: ReadError::Denied
+                }
+            );
+        }
+        assert_eq!(
+            fs::read(protected.join("package/assets/reference.txt")).unwrap(),
+            b"protected"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_ordinary_write_and_edit(
+        writes: &mut Writes,
+        workspace: &PackageDirectory,
+        path: &Path,
+    ) {
+        let ClientReply::WritePrepared { ticket, .. } = writes.prepare(
+            workspace,
+            Path::new("ordinary.txt"),
+            &WriteExpectation::Absent,
+            &encode(b"before edit"),
+        ) else {
+            panic!("disjoint mounted Workspace write must be admitted");
+        };
+        assert!(matches!(writes.commit(ticket), ClientReply::Written { .. }));
+        let ClientReply::EditPrepared { ticket, .. } = writes.prepare_edit(
+            workspace,
+            Path::new("ordinary.txt"),
+            &WriteExpectation::Current,
+            &[TextReplacement {
+                old_text: "before".into(),
+                new_text: "after".into(),
+            }],
+        ) else {
+            panic!("disjoint mounted Workspace edit must be admitted");
+        };
+        assert!(matches!(writes.commit(ticket), ClientReply::Written { .. }));
+        assert_eq!(fs::read(path.join("ordinary.txt")).unwrap(), b"after edit");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn readable_collection_requires_mount_evidence_and_allows_separate_filesystems() {
+        let (dir, workspace) = fixture();
+        let protected = dir.path().canonicalize().unwrap().join("skills");
+        fs::create_dir(&protected).unwrap();
+        let collection = fs::File::open(&protected).unwrap();
+        assert_eq!(
+            require_mount_separation(&protected, &collection, &workspace, |_, _, _| None),
+            Err(ReadError::SkillCollectionUnavailable)
+        );
+        assert_eq!(
+            require_mount_separation(&protected, &collection, &workspace, |_, _, _| Some(false)),
+            Ok(false)
+        );
+        assert_eq!(
+            require_mount_separation(&protected, &collection, &workspace, mounts_separate),
+            Ok(true)
+        );
+        let separate = PackageDirectory::open(Path::new("/proc")).unwrap();
+        assert_ne!(
+            rustix::fs::fstat(&collection).unwrap().st_dev,
+            rustix::fs::fstat(separate.descriptor()).unwrap().st_dev,
+        );
+        assert_eq!(
+            require_mount_separation(&protected, &collection, &separate, mounts_separate),
+            Ok(true)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unreadable_collection_requires_positive_mount_separation() {
         let (dir, _) = fixture();
         let base = dir.path().canonicalize().unwrap();
         let workspace = base.join("workspace");
@@ -1417,17 +1755,16 @@ mod tests {
                 &file,
                 &protected,
                 &target,
-                |root| {
+                |root, _, _| {
                     assert_eq!(root, protected);
                     evidence
                 },
             )
         };
         assert_eq!(prove(Some(true)), Ok(true));
-        for evidence in [Some(false), None] {
-            assert_eq!(prove(evidence), Err(ReadError::SkillCollectionUnavailable));
-            assert_eq!(fs::read(&file).unwrap(), b"unchanged");
-        }
+        assert_eq!(prove(Some(false)), Ok(false));
+        assert_eq!(prove(None), Err(ReadError::SkillCollectionUnavailable));
+        assert_eq!(fs::read(&file).unwrap(), b"unchanged");
     }
 
     #[test]
@@ -2084,5 +2421,31 @@ mod tests {
             ClientReply::Written { ticket: echoed, .. } if echoed == ticket
         ));
         assert_eq!(fs::read(dir.path().join("file")).unwrap(), b"abcd");
+    }
+    #[test]
+    fn a_disconnect_fences_new_crossings_while_terminal_drain_remains_bounded() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let arbitration = Arc::new(Arbitration::new());
+        let crossing = arbitration.clone();
+        let (entered, started) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            crossing.with_grant(|| {
+                entered.send(()).unwrap();
+                held.recv().unwrap();
+                Ok(())
+            })
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!arbitration.revoke_by(Instant::now() + Duration::from_millis(25)));
+        assert!(
+            arbitration.check_grant().is_err(),
+            "no new crossing enters after the disconnect fence"
+        );
+        release.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        assert!(arbitration.revoke_by(Instant::now() + Duration::from_secs(5)));
     }
 }

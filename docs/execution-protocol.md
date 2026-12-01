@@ -1170,6 +1170,17 @@ legacy Initialize request crosses origins before establishing a session,
 subsequent requests and cleanup start at the endpoint that issued the session ID.
 Shadowing a User service selects the Workspace service's credentials.
 
+The automatic installed Web/TUI sibling uses a minimal environment and supports
+Workspace HTTP services with literal headers. Services requiring a scoped
+credential use a separately operator-started Client, its operator-provided
+environment, and `--mcp-env SERVICE ORIGIN NAME` for each authorized name.
+The Client returns only the names requested by the selected source and granted
+for its exact service and destination origin; other names, services and origins
+are refused. These grants do not use the Host credential snapshot, and the
+automatic sibling does not forward ambient Host credentials. Native absolute
+file reads run as the Client user, and Bash retains the broader filesystem
+access described above; this credential boundary does not add a file-tool jail.
+
 Workspace stdio resolves path operands against the configuration directory
 and checks the executable, cwd and path arguments on the Client before launch.
 Use an absolute path or a relative path starting with `./` or `../` for
