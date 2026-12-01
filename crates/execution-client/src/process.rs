@@ -2762,9 +2762,9 @@ mod tests {
         let (entered, started) = std::sync::mpsc::channel();
         let (release, held) = std::sync::mpsc::channel();
         let mut registry = crate::skills::UserSkills::from_home(Some(workspace.clone()));
-        let mut hold = Some((entered, held));
+        let mut data_gate = Some((entered, held));
         if blocked_skill {
-            let (entered, held) = hold.take().unwrap();
+            let (entered, held) = data_gate.take().unwrap();
             registry.hold_dispatch_for_test(entered, held);
         }
         let skills = Arc::new(Mutex::new(registry));
@@ -2796,7 +2796,7 @@ mod tests {
                     skill_lane,
                     next_ticket: None,
                     mcp_environment: crate::mcp_environment::Grants::default(),
-                    data_hold: hold,
+                    data_hold: data_gate,
                 };
                 let mut data = data;
                 let outcome = crate::serve(
