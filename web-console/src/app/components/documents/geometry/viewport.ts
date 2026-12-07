@@ -244,10 +244,9 @@ export function mountGeometry(container: HTMLElement, object: Object3D, bounds: 
   };
   const reset = () => frameBounds(contentBounds.clone().translate(center.clone().negate()), 'isometric', true);
   const focus = () => { if (structure.selectedObject) frameBounds(section.frame(structure.bounds(structure.selectedObject, true))); };
-  const updateSection = (value?: Section) => {
+  const changeSection = (apply: () => void) => {
     if (disposed || !visible || options?.provisional) return;
-    invalidateZoomAnchor();
-    if (value) section.set(value); else section.reset();
+    invalidateZoomAnchor(); apply();
     renderer.clippingPlanes = section.value.enabled ? section.planes : uncutPlanes;
     sectionDrawDeadline = performance.now() + 16;
     updateHighlight();
@@ -257,6 +256,8 @@ export function mountGeometry(container: HTMLElement, object: Object3D, bounds: 
     else renderMoving(true);
     emit();
   };
+  const updateSection = (value: Section) => changeSection(() => section.set(value));
+  const resetSection = () => changeSection(section.reset);
   const visibility = (id: string, visible: boolean) => {
     if (!structure.visibility(id, visible)) return;
     invalidateZoomAnchor();
@@ -514,7 +515,8 @@ export function mountGeometry(container: HTMLElement, object: Object3D, bounds: 
     restoring = false; emit();
   } catch (error) { dispose(); throw error; }
   return { parts: structure.parts, fit, reset, focus, select, visibility, setVisible, inspect: structure.inspect,
-    updateSection, get section() { return section.value; },
+    updateSection, resetSection, get section() { return section.value; },
+    get sectionEmpty() { if (!section.value.enabled) return false; const box = structure.bounds(object, true); return !box.isEmpty() && section.frame(box).isEmpty(); },
     get viewportSize() { return { clientWidth: viewportWidth, clientHeight: viewportHeight }; },
     get focusedAxis() { return navigation.focusedAxis; }, focusAxis: navigation.focusAxis,
     setNavigationMode, get navigationMode() { return navigationMode; },

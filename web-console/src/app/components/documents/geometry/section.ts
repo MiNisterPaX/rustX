@@ -1,4 +1,4 @@
-import { Color, Mesh, Plane, type Box3, type Intersection, type Material, type Object3D, type Raycaster, type Vector3 } from 'three';
+import { Color, Mesh, Plane, Vector3, type Box3, type Intersection, type Material, type Object3D, type Raycaster } from 'three';
 import type { PreviewViewState } from '../../../../presentation/right-panel/preview-view-state';
 
 export type Section = NonNullable<NonNullable<PreviewViewState['geometry']>['section']>;
@@ -8,11 +8,30 @@ export function sectionCenter(bounds: Box3, axis: Section['axis']) {
   return bounds.min[axis] + (bounds.max[axis] - bounds.min[axis]) / 2;
 }
 
+export function sectionSlider(bounds: Box3, axis: Section['axis']) {
+  const min = bounds.min[axis], max = bounds.max[axis], span = max - min;
+  const precision = Number.EPSILON * Math.max(Math.abs(min), Math.abs(max));
+  const steps = span > 0 ? Math.max(1, Math.min(1000, precision ? Math.floor(span / precision) : 1000)) : 0;
+  const fractionDigits = steps ? Math.min(20, Math.max(0, Math.ceil(-Math.log10(span / steps)))) : 0;
+  return {
+    min, max, steps, fractionDigits,
+    position: (offset: number) => steps ? Math.round(steps * (offset - min) / span) : 0,
+    offset: (position: number) => position <= 0 ? min : position >= steps ? max : min + span * position / steps,
+  };
+}
+
+export function withSectionAxis(value: Section, bounds: Box3, axis: Section['axis']): Section {
+  return axis === value.axis ? value : { ...value, axis, offset: sectionCenter(bounds, axis) };
+}
+
 export function createSection(bounds: Box3, center: Vector3, saved?: Section) {
   const defaults: Section = { enabled: false, axis: 'z', offset: sectionCenter(bounds, 'z'), reversed: false };
   const plane = new Plane();
   const planes = [plane];
   let value = defaults;
+  // The GPU stores planes as floats. Keep the tolerance relative to the whole
+  // model, so a zero or thin axis still keeps surfaces on the plane.
+  const tolerance = 8 * 2 ** -23 * bounds.getSize(new Vector3()).length();
 
   function set(candidate: Section) {
     const axis = sectionAxes.includes(candidate.axis) ? candidate.axis : defaults.axis;
@@ -20,9 +39,6 @@ export function createSection(bounds: Box3, center: Vector3, saved?: Section) {
     value = { axis, offset: Math.min(bounds.max[axis], Math.max(bounds.min[axis], offset)),
       enabled: candidate.enabled === true, reversed: candidate.reversed === true };
     const direction = value.reversed ? -1 : 1;
-    // Center first so the tolerance is relative to model size, even for a
-    // small model a long way from the origin. The GPU stores planes as floats.
-    const tolerance = 8 * 2 ** -23 * (bounds.max[axis] - bounds.min[axis]);
     plane.normal.set(0, 0, 0)[axis] = direction;
     plane.constant = tolerance - direction * (value.offset - center[axis]);
   }
