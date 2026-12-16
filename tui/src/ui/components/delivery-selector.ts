@@ -1,5 +1,5 @@
 /**
- * `/files`: committed `present` deliveries of the focused Session.
+ * `/files`: committed deliveries of the focused Session.
  *
  * A presentation and intent surface only. Entries are the typed committed
  * delivery records the App Server pages to it; the selector never reads files,
@@ -218,7 +218,7 @@ export class DeliverySelector implements PopupContent, Focusable {
     } else if (this.#busy) {
       lines.push(role.meta("working…"));
     } else {
-      lines.push(role.meta("Committed present deliveries of this Session, newest first."));
+      lines.push(role.meta("Committed deliveries of this Session, newest first."));
     }
     lines.push("");
     const mode = this.#mode;

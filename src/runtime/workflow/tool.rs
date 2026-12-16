@@ -276,8 +276,8 @@ impl WorkflowRuntime {
     /// One exact admitted registration through the standard native
     /// invocation path and the invoking Session's execution binding.
     /// External Tools keep their own admitted materialization contract.
-    /// `retry` numbers this call of the visit; the flag says whether the
-    /// call's physical settlement is proven, as only then may it be handled.
+    /// The flag indicates proven physical settlement, required for retry,
+    /// error handling and delivery.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn invoke_tool(
         &self,
@@ -287,7 +287,7 @@ impl WorkflowRuntime {
         selector: &ExactToolSelector,
         arguments: &FixedLeafArguments,
         stdout: Option<crate::tools::output::BoundedStdoutCapture>,
-        retry: u32,
+        id: &ToolInvocationId,
         cancellation: &crate::runtime::cancellation::ExecutionCancellation,
     ) -> Result<(ToolExecutionResult, bool), WorkflowRunError> {
         let definition = run.tools.get(selector).ok_or_else(|| {
@@ -295,10 +295,6 @@ impl WorkflowRuntime {
                 "capability was not admitted to this Workflow".into(),
             )
         })?;
-        let id = ToolInvocationId::Workflow {
-            node: Box::new(node.clone()),
-            retry,
-        };
         self.read_model.node(node, |view| {
             view.invocation = Some(id.clone());
             view.tool_id = Some(definition.id.clone());
@@ -314,7 +310,7 @@ impl WorkflowRuntime {
                 LeafInvocationEvent::Fact(fact) => {
                     let prepared = matches!(fact, NativeInvocationFact::Prepared { .. });
                     let started = matches!(fact, NativeInvocationFact::Started);
-                    self.emit_native(run, &id, &definition.id, fact);
+                    self.emit_native(run, id, &definition.id, fact);
                     if prepared && let Some(effects) = &run.effects {
                         effects
                             .owner(
@@ -355,13 +351,6 @@ impl WorkflowRuntime {
                 if !confirmed && let Some(effects) = &run.effects {
                     effects.unproven(node, "native Tool outcome is unconfirmed; inspect its original owner, never replay the Workflow");
                 }
-                if !settled.result.deliveries.is_empty() {
-                    context
-                        .deliveries
-                        .lock()
-                        .expect("Workflow delivery manifest")
-                        .extend_from_slice(&settled.result.deliveries);
-                }
                 Ok((settled.result, confirmed))
             }
             Err(LeafInvocationError::Rejected(error)) => {
@@ -383,6 +372,59 @@ impl WorkflowRuntime {
                     terminal(ToolExecutionStatus::OutcomeUnknown { detail }),
                     false,
                 ))
+            }
+        }
+    }
+
+    pub(super) fn commit_delivery(
+        &self,
+        run: &WorkflowRun,
+        node: &WorkflowNodeInstance,
+        invocation: ToolInvocationId,
+        files: Vec<crate::tools::session_files::SessionFileReference>,
+        cancellation: &crate::runtime::cancellation::ExecutionCancellation,
+    ) -> Result<(), WorkflowRunError> {
+        use crate::durable::ConversationStoreError;
+        let started = run.started_nodes.lock().expect("Workflow node starts");
+        let event = RuntimeEventEnvelope {
+            tool_occurrence: None,
+            observation: None,
+            event_id: rustx_types::events::types::workflow_delivery_event_id(&invocation),
+            sequence: 0,
+            conversation_id: run.run_id.conversation_id.clone(),
+            attempt_id: run.run_id.origin.attempt_id().cloned(),
+            turn_id: None,
+            timestamp: Utc::now(),
+            event: RuntimeEvent::WorkflowDeliveryCommitted {
+                invocation,
+                after_nodes: *started,
+                files,
+            },
+        };
+        let signal = cancellation.clone();
+        let committed = self
+            .event_store
+            .commit_workflow_delivery(event, Box::new(move || signal.is_cancelled()));
+        drop(started);
+        match committed {
+            Ok(event) => {
+                self.read_model.publish_committed(event.sequence);
+                Ok(())
+            }
+            Err(ConversationStoreError::OperationCancelled) => {
+                Err(WorkflowRunError::from_cancellation(cancellation))
+            }
+            Err(error) => {
+                let detail = bound_workflow_diagnostic(format!(
+                    "Workflow delivery commit unconfirmed, inspect the original invocation and do not replay the Workflow: {error}"
+                ));
+                if let Some(effects) = &run.effects {
+                    effects.unproven(node, &detail);
+                }
+                Err(WorkflowRunError::ToolFailed {
+                    node: node.to_string(),
+                    status: ToolExecutionStatus::OutcomeUnknown { detail },
+                })
             }
         }
     }

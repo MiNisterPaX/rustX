@@ -602,6 +602,9 @@ impl RuntimeClientProjection {
             | RuntimeEvent::HookRunStarted { .. }
             | RuntimeEvent::HookRunSettled { .. }
             | RuntimeEvent::ConfigurationApplied { .. } => Vec::new(),
+            // The journal cursor refreshes the bounded transcript head for both
+            // tool and scheduled runs. Never forward the original manifest.
+            RuntimeEvent::WorkflowDeliveryCommitted { .. } => Vec::new(),
             // Workflow lifecycle/join facts are best-effort observability;
             // the successful child value and native terminal pair are the
             // separate durable authority. The Runtime Client continues to

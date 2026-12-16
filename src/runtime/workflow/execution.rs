@@ -844,6 +844,7 @@ impl WorkflowRuntime {
             // Node admission frontier: cancellation observation and aggregate
             // count reservation are synchronous, before any child preparation.
             {
+                let mut started_nodes = run.started_nodes.lock().expect("Workflow node starts");
                 let mut budgets = run.budgets.lock().expect("run budgets");
                 let charge = match node {
                     WorkflowNodeProgram::Agent(_) => StepCharge::Agent,
@@ -851,9 +852,8 @@ impl WorkflowRuntime {
                     _ => StepCharge::StepOnly,
                 };
                 budgets.admit(charge, cancellation)?;
-                // Both locks belong to Workflow; no callback or await enters
-                // another owner. Admission and its bounded native cut commit
-                // together before the first poll of any descendant work.
+                // Keep delivery ordered with this start without holding the
+                // resource budget across the journal write.
                 self.read_model.update(&run.run_id, |view| {
                     view.steps_consumed = budgets.steps;
                     view.agents_consumed = budgets.agents;
@@ -861,15 +861,19 @@ impl WorkflowRuntime {
                     // Append only after admission, under the same lock that
                     // orders parallel starts. Later state updates keep this
                     // position, including across nested blocks and loops.
-                    view.instances.push(WorkflowInstanceView::started(&node_instance, node));
+                    let mut instance = WorkflowInstanceView::started(&node_instance, node);
+                    instance.admission = Some(*started_nodes + 1);
+                    view.instances.push(instance);
                 });
+                drop(budgets);
+                self.emit_observability(
+                    run,
+                    RuntimeEvent::WorkflowNodeStarted {
+                        instance: node_instance.clone(),
+                    },
+                );
+                *started_nodes += 1;
             }
-            self.emit_observability(
-                run,
-                RuntimeEvent::WorkflowNodeStarted {
-                    instance: node_instance.clone(),
-                },
-            );
             started = true;
             self.record_node_input(run, &node_instance, node, input, &values);
             // This lease owns the complete admission/settlement future,
@@ -1270,6 +1274,7 @@ impl WorkflowRuntime {
                 } => {
                     let arguments = arguments.evaluate(input, &values)?;
                     begin_effect()?;
+                    let mut delivery = None;
                     let mut retries = 0;
                     // Only a proven-settled failure or timeout is retried or
                     // handled; anything else is projected and stops as before.
@@ -1277,8 +1282,12 @@ impl WorkflowRuntime {
                         // Every retry gets a fresh channel. Native diagnostics
                         // and the Workflow's complete stdout have distinct owners.
                         let stdout = result.stdout_capture(selector);
+                        let invocation = crate::tools::types::ToolInvocationId::Workflow {
+                            node: Box::new(node_instance.clone()),
+                            retry: retries,
+                        };
                         let (native, settled) = self
-                            .invoke_tool(run, context, &node_instance, selector, &arguments, stdout.clone(), retries, cancellation)
+                            .invoke_tool(run, context, &node_instance, selector, &arguments, stdout.clone(), &invocation, cancellation)
                             .await?;
                         let projected = async {
                             let value = result.project(&native, &node_instance, stdout.as_ref(), context, cancellation).await?;
@@ -1289,7 +1298,14 @@ impl WorkflowRuntime {
                         let handled = settled && !cancellation.is_cancelled()
                             && (output_error || matches!(native.status, crate::tools::types::ToolExecutionStatus::Failed { .. } | crate::tools::types::ToolExecutionStatus::TimedOut));
                         if !handled {
-                            break Ok(projected?);
+                            let value = projected?;
+                            if settled && native.status == crate::tools::types::ToolExecutionStatus::Success
+                                && matches!(selector, crate::capabilities::selection::ExactToolSelector::Builtin { name } if name == "present")
+                                && !native.deliveries.is_empty()
+                            {
+                                delivery = Some((invocation, native.deliveries));
+                            }
+                            break Ok(value);
                         }
                         if let Some(retry) = retry && retries < retry.max_retries
                             && (!output_error || matches!(result, super::tool::WorkflowToolProjection::Code { .. })) {
@@ -1327,6 +1343,12 @@ impl WorkflowRuntime {
                         view.checks_passed = value.get("passed").and_then(Value::as_bool);
                     });
                     reservation.commit(&value)?;
+                    // Delivery is independent of subsequent node or run failure.
+                    // Never route a commit error through Tool retry or on_error.
+                    if let Some((invocation, files)) = delivery {
+                        context.check_workflow_deadline(cancellation);
+                        self.commit_delivery(run, &node_instance, invocation, files, cancellation)?;
+                    }
                     // Physical settlement precedes this sole local commit.
                     // The value reports what the leaf observed, not a
                     // durable certification of current workspace bytes.

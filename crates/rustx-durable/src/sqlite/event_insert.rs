@@ -131,6 +131,7 @@ pub fn prepared(
             RuntimeEvent::AuxiliaryCallStarted { .. }
                 | RuntimeEvent::AuxiliaryCallSettled { .. }
                 | RuntimeEvent::AuxiliaryRetryScheduled { .. }
+                | RuntimeEvent::WorkflowDeliveryCommitted { .. }
                 | RuntimeEvent::ConfigurationApplied { .. }
         )
     {
@@ -200,6 +201,7 @@ pub(super) fn transcript_kind(event: &RuntimeEvent) -> Option<&'static str> {
         RuntimeEvent::InteractionRequested { .. } | RuntimeEvent::InteractionSettled { .. } => {
             Some("interaction_event")
         }
+        RuntimeEvent::WorkflowDeliveryCommitted { .. } => Some("workflow_delivery"),
         RuntimeEvent::ConfigurationApplied { .. } => Some("configuration_event"),
         _ => None,
     }

@@ -73,7 +73,8 @@ use crate::runtime::interaction::{InteractionRef, InteractionResponse};
 /// Version 96 carries Code Mode directory edits and reset provenance.
 /// Version 97 adds Session handles to Job observations and supervised controls.
 /// Version 98 expresses timeouts, waits and deadlines in seconds.
-pub const RUNTIME_CLIENT_PROTOCOL_VERSION: u16 = 98;
+/// Version 99 addresses independent Workflow deliveries by journal sequence.
+pub const RUNTIME_CLIENT_PROTOCOL_VERSION: u16 = 99;
 
 /// The external cursor of the Runtime Client observation stream.
 ///
@@ -1253,7 +1254,7 @@ mod tests {
     /// never implies anything about internal event types.
     #[test]
     fn protocol_version_is_independent_from_internal_event_types() {
-        assert_eq!(RUNTIME_CLIENT_PROTOCOL_VERSION, 98);
+        assert_eq!(RUNTIME_CLIENT_PROTOCOL_VERSION, 99);
         // Structural independence: no Runtime Client protocol type carries
         // a `schema_version` field, and serialized requests never embed it.
         let request = RuntimeClientRequest::Initialize {

@@ -1,11 +1,11 @@
-/** The sole untrusted-JSON → generated DTO boundary for App Server v96. */
+/** The sole untrusted-JSON → generated DTO boundary for App Server v97. */
 import { readFileSync } from "node:fs";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { fullFormats } from "ajv-formats/dist/formats.js";
-import type { ProtocolMessage, ServerOutput } from "../../../protocol/app-server/v96.ts";
+import type { ProtocolMessage, ServerOutput } from "../../../protocol/app-server/v97.ts";
 
 const schema = JSON.parse(readFileSync(
-  new URL("../../../protocol/app-server/v96.schema.json", import.meta.url),
+  new URL("../../../protocol/app-server/v97.schema.json", import.meta.url),
   "utf8",
 ));
 const ajv = new Ajv2020({

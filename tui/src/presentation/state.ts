@@ -126,6 +126,7 @@ export interface TranscriptConfigurationApplied {
 
 /** One entry of the rendered transcript. */
 export type TranscriptEntry =
+  | { kind: "workflow_delivery"; key: string; cursor: RuntimeClientTranscriptCursor; item: Extract<import("../protocol/app-server.ts").RuntimeClientTranscriptItem, { type: "workflow_delivery" }> }
   | { kind: "attempt_terminal"; key: string; cursor: RuntimeClientTranscriptCursor; turn: Extract<import("../protocol/app-server.ts").RuntimeClientTranscriptItem, { type: "attempt_terminal" }>["turn"] }
   | TranscriptCommitted
   | StreamingMessage
@@ -168,8 +169,8 @@ export interface PresentationState {
   inbound: InboundDiagnostics;
   /** Runtime-owned live interactions, reconstructed from snapshot/events. */
   pendingInteractions: DisplayInteraction[];
-  deferredTranscriptEntries: import("../../../protocol/app-server/v96.ts").CheckpointPageItem[];
-  messageDescriptors: import("../../../protocol/app-server/v96.ts").RuntimeClientMessageDescriptor[];
+  deferredTranscriptEntries: import("../../../protocol/app-server/v97.ts").CheckpointPageItem[];
+  messageDescriptors: import("../../../protocol/app-server/v97.ts").RuntimeClientMessageDescriptor[];
   jobs: RuntimeClientJob[];
   agents: RuntimeClientAgent[];
   /**
@@ -191,11 +192,11 @@ export interface PresentationState {
   /** The active runtime resource generation: context files, agent profile. */
   resources: RuntimeClientResourcesView;
   /** Published origins for visible qualified Skills when the inspection is deferred. */
-  pluginSkillOrigins?: readonly import('../../../protocol/app-server/v96.ts').SkillProvenance[];
+  pluginSkillOrigins?: readonly import('../../../protocol/app-server/v97.ts').SkillProvenance[];
   /** The session's *desired* model configuration. */
   sessionModel: SessionModelView | null;
   /** Availability and deferral published by the native Session model owner. */
-  modelStatus: import("../../../protocol/app-server/v96.ts").RuntimeClientModelStatus | null;
+  modelStatus: import("../../../protocol/app-server/v97.ts").RuntimeClientModelStatus | null;
   /**
    * The attached Agent runtime's frozen native Agent Extension composition.
    *
