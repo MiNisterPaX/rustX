@@ -202,8 +202,8 @@ impl RuntimeInner {
         if let Some(probe) = Self::probe_scheduled_owner_locked(&state, id) {
             return (Some(probe), None);
         }
-        let result = ownerless();
         drop(state);
+        let result = ownerless();
         (None, Some(result))
     }
 
