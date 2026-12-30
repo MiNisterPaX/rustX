@@ -403,6 +403,8 @@ impl RuntimeInner {
                             }));
                     }
                 }
+                tail.completion.joined.store(true, Ordering::Release);
+                tail.completion.notify.notify_waiters();
                 {
                     let mut state = self.lock_state();
                     if matches!(
@@ -412,8 +414,6 @@ impl RuntimeInner {
                         state.foreground.manual_tail = super::foreground::ManualTailState::None;
                     }
                 }
-                tail.completion.joined.store(true, Ordering::Release);
-                tail.completion.notify.notify_waiters();
                 self.settlement.notify_waiters();
                 self.wake.notify.notify_one();
             }
