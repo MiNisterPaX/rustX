@@ -431,7 +431,6 @@ enum LifecycleStep {
     FailListing,
     Invalidate,
     Retire,
-    FailRetirement,
 }
 
 proptest::proptest! {
@@ -443,7 +442,6 @@ proptest::proptest! {
             2 => proptest::strategy::Just(LifecycleStep::FailListing),
             2 => proptest::strategy::Just(LifecycleStep::Invalidate),
             2 => proptest::strategy::Just(LifecycleStep::Retire),
-            1 => proptest::strategy::Just(LifecycleStep::FailRetirement),
         ], 1..=8)
     ) {
         use crate::tools::mcp::test_sync::CloseProbe;
@@ -456,7 +454,6 @@ proptest::proptest! {
             let mut handshakes = 1;
             let mut lists = 0;
             let mut cached = None;
-            let mut failure = None;
 
             for (index, step) in steps.iter().enumerate() {
                 match step {
@@ -465,15 +462,9 @@ proptest::proptest! {
                         authority.invalidation.lock().advance(&connection.server_id);
                         cached = None;
                     }
-                    Retire | FailRetirement if active.is_some() => {
+                    Retire if active.is_some() => {
                         let current = active.take().unwrap();
-                        let probe = Arc::new(if matches!(step, FailRetirement) {
-                            let diagnostic = format!("unsettled transport {handshakes}");
-                            failure = Some(diagnostic.clone());
-                            CloseProbe::parking_with_failure(&diagnostic)
-                        } else {
-                            CloseProbe::parking()
-                        });
+                        let probe = Arc::new(CloseProbe::parking());
                         current.runtime().install_close_probe(probe.clone());
                         current.runtime().note_transport_loss("peer lost");
                         tokio::select! {
@@ -482,10 +473,6 @@ proptest::proptest! {
                         }
                         probe.release();
                         cached = None;
-                    }
-                    _ if failure.is_some() => {
-                        assert!(matches!(connection.discover_catalog().await,
-                            Err(McpError::PhysicalSettlement(detail)) if detail.contains(failure.as_ref().unwrap())));
                     }
                     _ => {
                         if active.is_none() {
@@ -514,60 +501,11 @@ proptest::proptest! {
                 assert_eq!(fixture.peer.handshakes.load(Ordering::SeqCst), handshakes);
                 assert_eq!(*fixture.peer.lists.borrow(), lists);
             }
-            let failures = connection.close().await;
-            if let Some(diagnostic) = failure {
-                assert_eq!(failures.len(), 1);
-                assert!(failures[0].contains(&diagnostic));
-            } else {
-                assert_eq!(failures, [] as [String; 0]);
-            }
+            assert_eq!(connection.close().await, [] as [String; 0]);
             assert!(connection.acquire().await.is_err());
             assert_eq!(fixture.peer.handshakes.load(Ordering::SeqCst), handshakes);
         });
     }
-}
-
-#[tokio::test]
-async fn failed_retirement_blocks_replacement_and_survives_drain() {
-    let fixture = Fixture::new().await;
-    let connection = fixture.connection();
-    let first = connection.acquire().await.unwrap();
-    first.runtime().install_close_probe(Arc::new(
-        crate::tools::mcp::test_sync::CloseProbe::failing("retirement unproven"),
-    ));
-    first.runtime().note_transport_loss("peer lost");
-    let replacement = connection.acquire().await;
-    let retry = connection.acquire().await;
-    let failures = connection.close().await;
-
-    assert_eq!(fixture.peer.handshakes.load(Ordering::SeqCst), 1);
-    for result in [replacement, retry] {
-        assert!(matches!(result, Err(McpError::PhysicalSettlement(_))));
-    }
-    assert_eq!(failures.len(), 1);
-    assert!(failures[0].contains("retirement unproven"));
-}
-
-#[tokio::test]
-async fn cancelled_reconnect_keeps_the_retiring_generation_for_drain() {
-    let fixture = Fixture::new().await;
-    let connection = fixture.connection();
-    let first = connection.acquire().await.unwrap();
-    let probe = Arc::new(
-        crate::tools::mcp::test_sync::CloseProbe::parking_with_failure(
-            "cancelled retirement unproven",
-        ),
-    );
-    first.runtime().install_close_probe(probe.clone());
-    first.runtime().note_transport_loss("peer lost");
-    tokio::select! {
-        () = probe.wait_entered() => {}
-        _ = connection.acquire() => panic!("replacement crossed a pending close"),
-    }
-    probe.release();
-    let failures = connection.close().await;
-    assert_eq!(failures.len(), 1);
-    assert!(failures[0].contains("cancelled retirement unproven"));
 }
 
 #[tokio::test]

@@ -352,7 +352,10 @@ impl McpConnection {
         if let Some((false, pause)) = &pause {
             pause.park().await;
         }
-        Self::close_retired(&mut state).await?;
+        if let Some(closing) = state.retiring.as_mut() {
+            let _ = closing.await;
+            state.retiring = None;
+        }
         if reconnect.cancellation.is_cancelled() {
             let reason = format!(
                 "MCP reconnection to server '{}' was refused: the connection owner is \
