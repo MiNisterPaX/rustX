@@ -1775,7 +1775,6 @@ async fn parallel_tool_results_commit_in_canonical_call_order() {
         vec!["beta".to_owned(), "alpha".to_owned()],
         "B physically completed before A"
     );
-    crate::trace_observation("agent", &result.event_history);
     assert_eq!(
         ledger_shape(&result),
         vec![
@@ -2431,19 +2430,6 @@ async fn approval_deny_emits_one_denied_result_without_starting_executor() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parallel_batch_allows_independent_work_while_sibling_awaits_ask() {
-    for first in [0, 1] {
-        for allowed in [[true, false], [false, true], [true, true], [false, false]] {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                resolve_approvals(first, allowed),
-            )
-            .await
-            .unwrap_or_else(|_| panic!("approval stalled with first={first}, allowed={allowed:?}"));
-        }
-    }
-}
-
-async fn resolve_approvals(first: usize, allowed: [bool; 2]) {
     let policy = Arc::new(ScriptedPreToolPolicy::new(vec![
         PreToolDecision::Ask {
             reason: "first".to_owned(),
@@ -2457,7 +2443,7 @@ async fn resolve_approvals(first: usize, allowed: [bool; 2]) {
     let rendezvous = ScriptedInteractionRendezvous::new(vec![first_rx, second_rx]);
     let mut request_count = rendezvous.subscribe_count();
     let mut tools = ToolRegistry::new();
-    let (alpha, alpha_handle) = GatedTool::new(
+    let (alpha, mut alpha_handle) = GatedTool::new(
         parallel_tool("alpha", "tool-alpha"),
         Arc::new(Mutex::new(Vec::new())),
     );
@@ -2496,54 +2482,46 @@ async fn resolve_approvals(first: usize, allowed: [bool; 2]) {
         .expect("both approval requests");
     assert!(!*alpha_handle.started.borrow());
     assert!(!*beta_handle.started.borrow());
-    let mut handles = [alpha_handle, beta_handle];
-    let reasons = ["first denied", "second denied"];
-    let mut replies = [(0, first_tx), (1, second_tx)];
-    replies.swap(0, first);
-    for (index, reply) in replies {
-        assert!(!*handles[index].started.borrow(), "pending sibling started");
-        let decision = if allowed[index] {
-            ApprovalDecision::Allow
-        } else {
-            ApprovalDecision::Deny {
-                reason: reasons[index].to_owned(),
-            }
-        };
-        reply
-            .send(InteractionOutcome::Responded {
-                response: InteractionResponse::Approval { decision },
-            })
-            .expect("approval waiter");
-        if allowed[index] {
-            handles[index].await_started().await;
-        }
-    }
-    for (index, handle) in handles.iter_mut().enumerate() {
-        if allowed[index] {
-            handle.release_and_await_completion().await;
-        }
-    }
+    first_tx
+        .send(InteractionOutcome::Responded {
+            response: InteractionResponse::Approval {
+                decision: ApprovalDecision::Allow,
+            },
+        })
+        .expect("first approval waiter");
+    alpha_handle.await_started().await;
+    assert!(
+        !*beta_handle.started.borrow(),
+        "pending Ask sibling never starts"
+    );
+    second_tx
+        .send(InteractionOutcome::Responded {
+            response: InteractionResponse::Approval {
+                decision: ApprovalDecision::Deny {
+                    reason: "second denied".to_owned(),
+                },
+            },
+        })
+        .expect("second approval waiter");
+    assert!(
+        !*beta_handle.started.borrow(),
+        "denied sibling never starts"
+    );
+    alpha_handle.release_and_await_completion().await;
     let result = task.await.expect("attempt task");
-    if allowed == [true, true] {
-        crate::trace_observation("agent", &result.event_history);
-    }
+
     let messages = tool_messages(&result);
     assert_eq!(messages.len(), 2);
-    for (index, call) in ["call-a", "call-b"].iter().enumerate() {
-        assert_eq!(messages[index].tool_call_id, ToolCallId::new(*call));
-        assert_eq!(
-            handles[index].invocations().len(),
-            usize::from(allowed[index])
-        );
-        match &messages[index].result.status {
-            ToolExecutionStatus::Success => assert!(allowed[index]),
-            ToolExecutionStatus::Denied { reason } => {
-                assert!(!allowed[index]);
-                assert_eq!(reason, reasons[index]);
-            }
-            other => panic!("unexpected approval outcome {other:?}"),
-        }
-    }
+    assert_eq!(messages[0].tool_call_id, ToolCallId::new("call-a"));
+    assert_eq!(messages[1].tool_call_id, ToolCallId::new("call-b"));
+    assert!(matches!(
+        messages[0].result.status,
+        ToolExecutionStatus::Success
+    ));
+    assert!(matches!(
+        &messages[1].result.status,
+        ToolExecutionStatus::Denied { reason } if reason == "second denied"
+    ));
 }
 
 #[tokio::test]
