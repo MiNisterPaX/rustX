@@ -384,12 +384,10 @@ export class TraceReads {
   }
 
   private traceReads = new Map<string, { dirty: boolean; work: Promise<void> }>();
-  /** Attachment+epoch scopes whose empty live head already recovered once. */
-  private readonly traceHeadRecoveries = new Map<string, string>();
   repairDomain(id: string) {
     // An unopened empty head always reads the latest cut on first demand.
     const cache = this.port.state().views[id]?.trace;
-    if (!this.traceHeadRecoveries.has(id) && !cache?.page.records.length && !cache?.selection) return;
+    if (!cache?.page.records.length && !cache?.selection) return;
     const observation = this.port.observe(id);
     if (!observation) return;
     const authority = this.traceAuthorities.get(id);
@@ -456,35 +454,10 @@ export class TraceReads {
     const trace = this.port.state().views[id]?.trace;
     if (!trace || trace.located || trace.loading || trace.error) return Promise.resolve();
     if (trace.page.next_cursor == null) {
-      if (trace.page.records.length === 0) return this.recoverTraceHead(id, trace);
       return Promise.resolve();
     }
     if (traceWindowReady(trace.page.records)) return Promise.resolve();
     return this.loadEarlierTrace(id, true);
-  }
-
-  /** Re-read the live Trace head once for the current attachment and cache
-   * epoch. Fenced exactly like older-page reads; it publishes only the native
-   * `session/trace` reply and surfaces failures on the cache. */
-  private recoverTraceHead(id: string, trace: TraceCache): Promise<void> {
-    const observation = this.port.observe(id);
-    if (!observation) return Promise.resolve();
-    const { target } = observation;
-    const scope = `${target.attachment_id}:${trace.epoch}`;
-    if (this.traceHeadRecoveries.get(id) === scope) return Promise.resolve();
-    this.traceHeadRecoveries.set(id, scope);
-    const authority = this.traceAuthorities.get(id);
-    const current = () => observation.current()
-      && this.traceAuthorities.get(id) === authority
-      && this.port.state().views[id]?.trace?.epoch === trace.epoch;
-    this.port.setSession(id, { trace: { ...trace, loading: true, error: undefined, errorKind: undefined } });
-    return this.refreshDomain(id).catch(error => {
-      if (current() && !isReplacedScopeError(error)) {
-        this.port.setSession(id, { trace: { ...this.port.state().views[id]!.trace!, error: rawTraceErrorDetail(error), errorKind: classifyTraceError(error) } });
-      }
-    }).finally(() => {
-      if (current()) this.port.setSession(id, { trace: { ...this.port.state().views[id]!.trace!, loading: false } });
-    });
   }
 
   async loadEarlierTrace(id: string, initial = false, gapBefore?: string) {
@@ -987,7 +960,6 @@ export class TraceReads {
     this.traceReads.delete(id);
     this.traceAuthorities.delete(id);
     this.previewLoads.delete(id);
-    this.traceHeadRecoveries.delete(id);
     this.lineageLoads.delete(id);
     this.resetRecoveryCount(id);
     const prefix = `${id}:`;
@@ -1000,7 +972,6 @@ export class TraceReads {
     this.traceReads.clear();
     this.traceAuthorities.clear();
     this.previewLoads.clear();
-    this.traceHeadRecoveries.clear();
     this.lineageLoads.clear();
     this.cutRecoveries.clear();
     this.consecutiveRecoveries.clear();

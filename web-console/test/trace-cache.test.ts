@@ -63,35 +63,6 @@ it('a later automatic overlapping Trace repair clears its failure and retains pe
   expect(server.requests.filter(row=>row.request.method==='session/checkpoint')).toHaveLength(1);
   expect(server.requests.filter(row=>row.request.method==='session/traceHistoryDetail')).toHaveLength(1);
 });
-it('resumed Session replay repairs its independent Trace head without a new checkpoint', async () => {
-  server = new Server();
-  await server.attached('A');
-  server.held.add('session/trace');
-  const published = checkpoint(snapshot(), '1');
-  server.socket.deliver({jsonrpc:'2.0',method:'session/event',params:{target:server.target('A'),cursor:'1',event:{type:'projection_transition',events:[{type:'trace_changed'}],metadata:{read_cut:published.read_cut,content:published.content,collections:published.collections}}}});
-  const firstWork = server.client.loadInitialTrace('A');
-  const first=await server.waitFor('session/trace',1);
-  const page={read_cut:{...rootCut(),revision:'1',through:'1'},records:[entry(10),entry(11,{state:'running'})]};
-  server.socket.success(first,{refreshed:traceRefreshed(first),type:'trace',page});await firstWork;
-  expect(server.client.getSnapshot().views.A.snapshot?.trace.records).toEqual([]);
-  expect(server.client.getSnapshot().views.A.trace?.page.records.at(-1)?.state).toBe('running');
-  const originalTarget=server.target('A');
-  await server.connect();
-  await server.client.attach('A');
-  expect(server.target('A').runtime_incarnation).toBe(originalTarget.runtime_incarnation);
-  expect(server.target('A').attachment_id).not.toBe(originalTarget.attachment_id);
-  expect(server.client.getSnapshot().views.A.observationState).toBe('following');
-  expect(server.client.getSnapshot().views.A.cursor).toBe('1');
-  expect(server.requests.filter(row=>row.request.method==='session/checkpoint')).toHaveLength(1);
-  expect(server.requests.filter(row=>row.request.method==='session/trace')).toHaveLength(2);
-  const repair=await server.waitFor('session/trace',2);
-  const work=server.client['traces']['traceReads'].get('A')!.work;
-  server.socket.success(repair,{refreshed:traceRefreshed(repair),type:'trace',page});await work;
-  expect(server.requests.filter(row=>row.request.method==='session/checkpoint')).toHaveLength(1);
-  expect(server.requests.filter(row=>row.request.method==='session/subscribe').at(-1)?.request.params).toMatchObject({after_cursor:'1'});
-  expect(server.client.getSnapshot().views.A.cursor).toBe('1');
-  expect(server.client.getSnapshot().views.A.trace?.page.records).toEqual(page.records);
-});
 it('a failed native Trace repair stays visible while Session follows and a later explicit retry succeeds', async () => {
   server = new Server();
   server.snapshots.set('A', {...snapshot(), trace:{records:[entry(10)], read_cut:rootCut()}});
@@ -483,29 +454,6 @@ it('a replacement carrying an older Trace cut repairs it without cancelling pend
   expect(server.client.getSnapshot().views.A.trace?.details['trace:10']?.detail).toEqual(detail(10));
   expect(server.client.getSnapshot().views.A.trace?.page.records.map(row=>row.id)).toEqual(['trace:10','trace:11']);
   expect(server.requests.filter(row=>row.request.method==='session/checkpoint')).toHaveLength(1);
-});
-
-it('native TraceChanged coalesces burst reads independently of Session enrichment', async () => {
-  server = new Server(); await server.attached('A');
-  server.held.add('session/trace');
-  let cursor = 0;
-  const emit = (event: import('../../protocol/app-server/v106').RuntimeClientEvent) => server.socket.deliver({ jsonrpc: '2.0', method: 'session/event', params: { target: server.target('A'), cursor: String(++cursor), event } });
-  emit({ type: 'read_domains_updated', transcript: { entries: [] }, trace: {records:[],next_cursor:null} });
-  expect(server.requests.filter(row => row.request.method === 'session/trace')).toHaveLength(0);
-  const initial = server.client.loadInitialTrace('A');
-  const first = await server.waitFor('session/trace', 1);
-  for (let i = 0; i < 100; i++) emit({ type: 'trace_changed' });
-  expect(server.requests.filter(row => row.request.method === 'session/trace')).toHaveLength(1);
-  server.socket.success(first, {refreshed:traceRefreshed(first), type: 'trace', page: {read_cut:rootCut(), records: [entry(1)] } });
-  const second = await server.waitFor('session/trace', 2);
-  const observed = new Promise<void>(resolve => { const stop = server.client.subscribe(() => {
-    if (server.client.getSnapshot().views.A.trace?.page.records.some(row => row.id === 'trace:2')) { stop(); resolve(); }
-  }); });
-  server.socket.success(second, {refreshed:traceRefreshed(second), type: 'trace', page: {read_cut:rootCut(), records: [entry(1), entry(2)] } });
-  await initial;
-  await observed;
-  expect(server.requests.filter(row => row.request.method === 'session/trace')).toHaveLength(2);
-  expect(server.requests.filter(row => row.request.method === 'session/checkpoint')).toHaveLength(1);
 });
 
 it('a delayed summary cannot roll back a newer native head while retained detail stays readable', async () => {
