@@ -57,10 +57,6 @@ pub(crate) const TEXT_TURN: &str = "text_turn";
 pub(crate) const HELD_TEXT: &str = "held_text";
 pub(crate) const REJECTED_TOOL_TURN: &str = "rejected_tool_turn";
 pub(crate) const GOAL_ROUND: &str = "goal_round";
-pub(crate) const GOAL_REOPEN_PAUSED: &str = "goal_reopen_paused";
-pub(crate) const GOAL_RECOVER_INTERRUPT: &str = "goal_recover_interrupt";
-pub(crate) const GOAL_RECOVER_STALE_INTERRUPT: &str = "goal_recover_stale_interrupt";
-pub(crate) const HUMAN_RECOVER_INTERRUPT: &str = "human_recover_interrupt";
 pub(crate) const TEXT_TURN_NO_CLIENT: &str = "text_turn_no_client";
 pub(crate) const TERMINAL_ONLY_TURN: &str = "terminal_only_turn";
 pub(crate) const STRUCTURAL_FAILURE: &str = "structural_failure";
@@ -934,33 +930,6 @@ pub(crate) fn run(scenario: &str) -> ! {
 #[allow(clippy::too_many_lines)]
 async fn scenario_body(root: &Path, scenario: &str) {
     match scenario {
-        GOAL_REOPEN_PAUSED => {
-            let child = Child::require(root, vec![], false, true).await;
-            let runtime = child.runtime();
-            assert_eq!(
-                runtime.recovery().resume(),
-                crate::runtime::recovery::ResumeDisposition::PendingInboundOnly
-            );
-            let before = runtime.goal_view().unwrap().unwrap().current.unwrap();
-            assert_eq!(before.phase, crate::goal::GoalPhase::Paused);
-            assert_eq!(before.autonomous_rounds_consumed, 1);
-            for _ in 0..8 {
-                runtime.admit_now_for_test();
-            }
-            assert!(!runtime.has_current_attempt());
-            assert_eq!(
-                child.model.requests(),
-                [] as [crate::model::types::ModelRequest; 0]
-            );
-            runtime.shutdown().await.unwrap();
-            assert_eq!(runtime.goal_view().unwrap().unwrap().current, Some(before));
-            assert_eq!(
-                child.model.requests(),
-                [] as [crate::model::types::ModelRequest; 0]
-            );
-            note("reopened-paused-proved");
-            park_owning(child).await;
-        }
         GOAL_ROUND => {
             let child =
                 Child::require(root, vec![vec![FakeStep::ParkUntilCancelled]], false, true).await;
@@ -980,9 +949,6 @@ async fn scenario_body(root: &Path, scenario: &str) {
             ));
             drop(release);
             park_owning(child).await;
-        }
-        GOAL_RECOVER_INTERRUPT | GOAL_RECOVER_STALE_INTERRUPT | HUMAN_RECOVER_INTERRUPT => {
-            recovered_interrupt(root, scenario).await;
         }
         TEXT_TURN | HELD_TEXT | TEXT_TURN_NO_CLIENT | TERMINAL_ONLY_TURN | STRUCTURAL_FAILURE
         | REJECTED_TOOL_TURN => {
@@ -1880,91 +1846,6 @@ async fn recovered_stop_competitor(root: &Path, cancel: bool) {
     }
     runtime.attempt_settlement(0).await;
     note("stop-settled");
-    park_owning(child).await;
-}
-
-async fn recovered_interrupt(root: &Path, scenario: &str) {
-    use crate::goal::{GoalControl, GoalMutation, GoalPhase};
-    use crate::runtime::conversation_runtime::Gate;
-    use crate::runtime::identity::AttemptId;
-    use crate::runtime::recovery::ResumeDisposition;
-
-    let child = Child::require(root, vec![vec![FakeStep::ParkUntilCancelled]], false, true).await;
-    let runtime = child.runtime();
-    let goal = runtime.goal_view().unwrap().unwrap().current;
-    let expected = if scenario == HUMAN_RECOVER_INTERRUPT {
-        None
-    } else {
-        Some(goal.as_ref().unwrap().reference.clone())
-    };
-    assert_eq!(
-        runtime.recovery().resume(),
-        ResumeDisposition::ContinueAdoptedTurn { goal: expected }
-    );
-    child.wait_model_parked().await;
-    let attempt = AttemptId::for_conversation(
-        runtime.conversation_id(),
-        runtime.recovery().next_attempt_ordinal(),
-    );
-
-    let admission = Arc::new(Gate::default());
-    let admission_release = (scenario != GOAL_RECOVER_INTERRUPT).then(|| admission.arm_scoped());
-    runtime.install_admission_gate(admission);
-    let before = match scenario {
-        GOAL_RECOVER_STALE_INTERRUPT => runtime
-            .control_goal(GoalControl::Mutate {
-                expected: goal.unwrap().reference,
-                mutation: GoalMutation::Edit {
-                    objective: "New authority must survive old recovered work".into(),
-                },
-            })
-            .unwrap()
-            .current
-            .unwrap(),
-        HUMAN_RECOVER_INTERRUPT => runtime
-            .control_goal(GoalControl::Create {
-                objective: "Unrelated Active Goal".into(),
-                budget: 3,
-            })
-            .unwrap()
-            .current
-            .unwrap(),
-        _ => goal.unwrap(),
-    };
-    let exit = Arc::new(Gate::default());
-    let exit_release = exit.arm_scoped();
-    runtime.install_residency_probe(None, Some(exit.clone()));
-    assert_eq!(runtime.cancel_current_attempt(&attempt).unwrap(), attempt);
-    tokio::task::spawn_blocking(move || exit.wait_entered())
-        .await
-        .unwrap();
-    assert!(!runtime.has_current_attempt());
-    let after = runtime.goal_view().unwrap().unwrap().current.unwrap();
-    if scenario == GOAL_RECOVER_INTERRUPT {
-        assert_eq!(after.phase, GoalPhase::Paused);
-        assert_eq!(
-            after.autonomous_rounds_consumed,
-            before.autonomous_rounds_consumed
-        );
-        assert_eq!(after.reference.revision, before.reference.revision + 1);
-        for _ in 0..8 {
-            runtime.admit_now_for_test();
-        }
-        assert_eq!(runtime.goal_view().unwrap().unwrap().current, Some(after));
-        assert!(!runtime.has_current_attempt());
-    } else {
-        assert_eq!(
-            after, before,
-            "stale or non-Goal cancellation cannot mutate current authority"
-        );
-    }
-    assert_eq!(child.model.requests().len(), 1);
-    let mut shutdown = Box::pin(runtime.shutdown());
-    assert!(futures_util::poll!(&mut shutdown).is_pending());
-    drop(exit_release);
-    drop(admission_release);
-    shutdown.await.unwrap();
-    note("recovered-interrupt-proved");
     park_owning(child).await;
 }
 

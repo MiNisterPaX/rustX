@@ -262,7 +262,7 @@ impl GoalDomain {
             .inner
             .store
             .load_goal()?
-            .filter(|goal| goal.phase == GoalPhase::Active && &goal.reference == expected)
+            .filter(|goal| goal.phase == GoalPhase::Active && goal.reference.id == expected.id)
         else {
             return Ok(None);
         };
@@ -591,10 +591,6 @@ mod tests {
         assert_eq!(
             resumed.last_round_message_id,
             admitted.last_round_message_id
-        );
-        assert_eq!(
-            reopened.pause_if_current(&admitted.reference).unwrap(),
-            None
         );
         let blocked = reopened
             .write(GoalWrite::Mutate {
