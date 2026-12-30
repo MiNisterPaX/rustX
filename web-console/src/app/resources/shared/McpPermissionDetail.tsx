@@ -43,7 +43,6 @@ export function McpPermissionDetail({
           legendHidden
           authored={authored} revision={mcp.revision}
           blank={{ definition: { type: 'stdio', command: '', args: [], permissions: blankResourcePermissions }, retained_env: [], retained_headers: [] }}
-          removable={false}
           saveLabel={tx('resources:mcp.save-rules')}
           mutation={value => ({ kind: 'mcp', id: name, authored: value })}
         >

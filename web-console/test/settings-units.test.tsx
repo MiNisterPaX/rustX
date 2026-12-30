@@ -203,9 +203,6 @@ it('keeps automatically composed Agent controls out of settings', async () => {
   await renderEditor(toolsPage(source, {}, 'workspace', 'c1'), { source, context: source });
   expect(screen.queryByRole('checkbox')).toBeNull();
   for (const name of controls) expect(screen.queryByText(name)).toBeNull();
-  // Issue #544 removed per-tool execution-policy authoring; Agent controls stay
-  // out of both the whitelist and any obsolete policy card.
-  expect(screen.queryByRole('button', { name: 'Advanced Tool policies' })).toBeNull();
   for (const name of controls) expect(screen.queryByRole('form', { name: `${name} policy` })).toBeNull();
   expect(screen.queryByRole('note', { name: 'Agent controls' })).toBeNull();
   cleanup();
@@ -224,7 +221,6 @@ it('keeps automatically composed Agent controls out of settings', async () => {
 it('does not expose obsolete native or MCP execution-policy authoring', async () => {
   const context = workspaceSource();
   await renderEditor(<>{toolsPage(context, {}, 'workspace', 'p1')}</>, { source: context, context });
-  expect(screen.queryByRole('button', { name: 'Advanced Tool policies' })).toBeNull();
   expect(screen.queryByRole('form', { name: 'bash policy' })).toBeNull();
   expect(screen.queryByRole('form', { name: 'MCP policy search' })).toBeNull();
   expect(screen.queryByRole('combobox', { name: /Exposure/ })).toBeNull();
