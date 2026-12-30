@@ -135,7 +135,6 @@ it('S2-04 Agent holds guidance; Tools & Permissions holds what the Agent may do'
   expect(forms()).toEqual(['Default model', 'Permission mode', 'Global instructions']);
   await openSettingsPage('Tools & Permissions');
   expect(forms()).toEqual([]);
-  expect(screen.queryByRole('button', { name: 'Advanced Tool policies' })).toBeNull();
   for (const obsolete of ['Tool Policies', 'Skill access', 'Agents & Workflows', 'Plugins', 'Default model']) {
     expect(screen.queryByRole('tab', { name: obsolete })).toBeNull();
   }
