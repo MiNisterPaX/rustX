@@ -1,0 +1,286 @@
+name: Benchmark score (web)
+run-name: ${{ github.ref_name }} ${{ github.sha }}
+
+on:
+  push:
+    branches:
+      - 'score/**'
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "24.22.0"
+  PROPTEST_RNG_SEED: '757'
+  RUSTX_FC_SEED: '757'
+
+jobs:
+
+  browser-prepare:
+    name: Browser inputs (build once)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - &browser-toolchain
+        name: Install pinned browser toolchain
+        working-directory: web-console
+        run: |
+          corepack enable
+          corepack install
+          pnpm install --frozen-lockfile
+      # The Web build and the Playwright inventory load the shared TUI
+      # protocol decoder and App Server protocol modules, so their own
+      # dependencies must be present.
+      - name: Install the TUI and App Server protocol dependencies
+        run: |
+          (cd tui && pnpm install --frozen-lockfile)
+          (cd protocol/app-server && pnpm install --frozen-lockfile)
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+      - name: Install SQLite binding build dependency
+        uses: ./.github/actions/libclang
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: web-console
+          save-if: true
+      - name: Build the real App Server, native Tool supervisors, Artifact fixture and production Web bundle
+        working-directory: web-console
+        run: node scripts/browser-artifact.ts pack "$RUNNER_TEMP/browser-prepared"
+      # Playwright's own discovery of the checked-out suite, bound to these
+      # inputs, narrowed to the plan's selection: FULL is every discovered
+      # test in six shards; FAST is the @smoke tests, every test of a changed
+      # spec and, for a presentation change, the presentation contracts
+      # (screenshot-reference specs and @presentation tests).
+      # Files go to shards by measured cost (test/e2e/shard-weights.json), as
+      # each shard's Playwright --test-list. The coverage gate compares every
+      # shard's run against this inventory.
+      - name: Discover the browser test inventory and assign the shards
+        working-directory: web-console
+        env:
+          BROWSER_SELECTION: '{"selection":"full","shards":[1,2,3,4,5,6],"specs":[],"presentation":false}'
+        run: |
+          mkdir "$RUNNER_TEMP/browser-inventory"
+          node scripts/browser-shards.ts inventory "$RUNNER_TEMP/browser-prepared/browser-prepared.json" "$RUNNER_TEMP/browser-inventory"
+      - name: Package the prepared inputs
+        run: tar -C "$RUNNER_TEMP/browser-prepared" -cf - . | zstd -T0 -1 -o "$RUNNER_TEMP/browser-prepared.tar.zst"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: browser-prepared
+          path: ${{ runner.temp }}/browser-prepared.tar.zst
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: browser-inventory
+          path: ${{ runner.temp }}/browser-inventory/
+          retention-days: 14
+          if-no-files-found: error
+
+
+  web-client:
+    name: Web client, Host and launcher tests
+    needs: [browser-prepare]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      RUSTX_FC_SCALE: '2'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install pinned Web dependencies
+        working-directory: web-console
+        run: |
+          corepack enable
+          corepack install
+          pnpm install --frozen-lockfile
+      - name: Install the TUI and App Server protocol dependencies
+        run: |
+          (cd tui && pnpm install --frozen-lockfile)
+          (cd protocol/app-server && pnpm install --frozen-lockfile)
+      - name: Install and check development launchers
+        working-directory: dev
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm test
+      - uses: ./.github/actions/document-runtime
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v10.3.3
+      - name: Prepare the existing provider emulator
+        working-directory: test-support/fake-provider
+        run: uv sync --frozen
+      # Native client tests exec the real App Server and PTY supervisor.
+      - uses: ./.github/actions/browser-inputs
+      - name: Lint and architecture boundaries
+        working-directory: web-console
+        run: pnpm lint
+      - name: Typecheck
+        working-directory: web-console
+        run: pnpm typecheck
+      - name: Deterministic native client and presentation tests
+        working-directory: web-console
+        run: pnpm exec vitest run --reporter=default --reporter=json --outputFile.json=score-report/vitest.json
+      - name: Deterministic incremental rendering counters
+        working-directory: web-console
+        run: pnpm test:issue-420-performance
+      - name: Product UI translation ownership
+        working-directory: web-console
+        run: pnpm check:i18n
+      - name: Source provenance and dependency notices
+        working-directory: web-console
+        run: pnpm check:provenance
+      - name: Upload per-test evidence for scoring
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: score-vitest
+          path: web-console/score-report/
+          if-no-files-found: ignore
+
+
+  # Two runners, one Playwright worker each, each running whole spec files
+  # from its assigned list. Each shard runs against the prepared inputs only after
+  # browser-tests.sh re-verifies them, re-checks the installed production
+  # bundle's provenance, and drives Chromium in the digest-pinned Playwright
+  # container (fonts and rasterization included), exactly as `pnpm test:e2e`.
+  browser-shard:
+    name: Browser acceptance (shard ${{ matrix.shard }}/${{ strategy.job-total }})
+    needs: [browser-prepare]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - *browser-toolchain
+      - name: Install the TUI client and development launchers used by browser acceptance
+        run: |
+          (cd tui && pnpm install --frozen-lockfile)
+          (cd dev && pnpm install --frozen-lockfile)
+          (cd protocol/app-server && pnpm install --frozen-lockfile)
+      - uses: ./.github/actions/document-runtime
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v10.3.3
+      - name: Prepare the existing provider emulator
+        working-directory: test-support/fake-provider
+        run: uv sync --frozen
+      - uses: ./.github/actions/browser-inputs
+      - uses: actions/download-artifact@v8
+        with:
+          name: browser-inventory
+          path: ${{ runner.temp }}/inventory
+      - name: Record the shard's identity
+        working-directory: web-console
+        run: |
+          mkdir -p shard-report
+          node scripts/browser-shards.ts identity ${{ matrix.shard }}/${{ strategy.job-total }} shard-report/identity.json
+      - name: Provenance of the installed production bundle
+        working-directory: web-console
+        run: node scripts/provenance.ts --artifact
+      - name: Browser acceptance against the real App Server and Product Host
+        working-directory: web-console
+        env:
+          RUSTX_BROWSER_PREPARED: "1"
+          PLAYWRIGHT_BLOB_OUTPUT_NAME: report-${{ matrix.shard }}.zip
+        run: bash scripts/browser-tests.sh --test-list "$RUNNER_TEMP/inventory/shard-${{ matrix.shard }}.txt"
+      - name: Shard report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: browser-shard-${{ matrix.shard }}
+          path: |
+            web-console/shard-report/
+            web-console/blob-report/
+          if-no-files-found: ignore
+          overwrite: true
+      - name: Browser evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: browser-evidence-shard-${{ matrix.shard }}
+          path: web-console/test-results/
+          if-no-files-found: ignore
+          overwrite: true
+
+
+  browser-report:
+    name: Browser acceptance coverage
+    needs: [browser-prepare, browser-shard]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install pinned report toolchain
+        working-directory: web-console
+        run: |
+          corepack enable
+          corepack install
+          pnpm install --frozen-lockfile --dev --ignore-scripts
+      - uses: actions/download-artifact@v8
+        with:
+          name: browser-inventory
+          path: ${{ runner.temp }}/inventory
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: browser-shard-*
+          path: ${{ runner.temp }}/shards
+      - name: Normalize a single-shard artifact layout
+        run: |
+          if [ -f "$RUNNER_TEMP/shards/shard-report/identity.json" ]; then
+            shard=$(node -e "console.log(JSON.parse(require('fs').readFileSync('$RUNNER_TEMP/shards/shard-report/identity.json','utf8')).shard)")
+            dest="$RUNNER_TEMP/shards/browser-shard-$shard"
+            mkdir -p "$dest"
+            for entry in shard-report blob-report; do
+              [ -d "$RUNNER_TEMP/shards/$entry" ] && mv "$RUNNER_TEMP/shards/$entry" "$dest/$entry"
+            done
+          fi
+      - name: Merge the shard reports
+        working-directory: web-console
+        env:
+          PLAYWRIGHT_HTML_OUTPUT_DIR: ${{ runner.temp }}/merged/html
+          PLAYWRIGHT_HTML_OPEN: never
+          PLAYWRIGHT_JSON_OUTPUT_NAME: ${{ runner.temp }}/merged/report.json
+        run: |
+          mkdir -p "$RUNNER_TEMP/blobs"
+          find "$RUNNER_TEMP/shards" -path '*/blob-report/*.zip' -exec cp {} "$RUNNER_TEMP/blobs/" \;
+          pnpm exec playwright merge-reports --reporter=html,json "$RUNNER_TEMP/blobs"
+      - name: Verify complete coverage across shards
+        working-directory: web-console
+        run: |
+          for shard in "$RUNNER_TEMP"/shards/browser-shard-*; do
+            # Each artifact holds shard-report/{identity,report}.json.
+            mkdir -p "$RUNNER_TEMP/runs/$(basename "$shard")"
+            cp "$shard"/shard-report/*.json "$RUNNER_TEMP/runs/$(basename "$shard")/" 2>/dev/null || true
+          done
+          node scripts/browser-shards.ts verify "$RUNNER_TEMP/inventory/browser-inventory.json" "$RUNNER_TEMP/runs"
+      - name: All selected shards succeeded
+        run: test "${{ needs.browser-shard.result }}" = success
+      - name: Merged browser report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-console-browser-report
+          path: ${{ runner.temp }}/merged/
+          if-no-files-found: ignore
