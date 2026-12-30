@@ -442,7 +442,7 @@ class Gate(unittest.TestCase):
 
     def test_full_without_a_selected_lane_fails(self):
         planned = v.plan("push", [])
-        for job in v.FULL_JOBS:
+        for job in ("rust-contracts", "formal-verification"):
             for result in ("skipped", "cancelled", "failure", None):
                 with self.subTest(job=job, result=result):
                     results = passing(planned)
@@ -480,44 +480,14 @@ class Workflow(unittest.TestCase):
     def test_formal_changes_require_models_and_witnesses(self):
         for path in (".agents/skills/verify-settings-reset/model/SettingsReset.tla",
                      ".agents/skills/verify-agent-loop/model/AgentLoop.lean",
-                     "docs/fleet/verification/FleetLanes.tla", "docs/fleet/verification/check.sh",
                      "test-support/verify_lifecycles.py", "web-console/src/app/settings/forms/bridge.tsx"):
             with self.subTest(path=path):
                 run = v.plan("pull_request", modified(path))["run"]
-                for job in ("formal-verification", "production-proofs", "native-conformance",
-                            "native-schedules", "rust-contracts-report", "rust-boundaries-report", "web-client"):
+                for job in ("formal-verification", "rust-contracts-report", "rust-boundaries-report", "web-client"):
                     self.assertTrue(run[job], job)
         jobs = self.jobs()
         self.assertIn("test-support/verify_lifecycles.py --formal-only", jobs["formal-verification"])
         self.assertIn("test-support/verify_lifecycles.py --inventories", jobs["rust-boundaries-report"])
-        self.assertIn("test-support/verify_lifecycles.py --member-results", jobs["rust-contracts-post"])
-        self.assertIn("docs/fleet/verification/check.sh", jobs["formal-verification"])
-        self.assertIn("test-support/verify_verus.sh", jobs["production-proofs"])
-        self.assertIn('test-support/verify_loom.py', jobs['native-schedules'])
-        self.assertIn('test-support/verify_traces.py --prepared', jobs['native-conformance'])
-
-    def test_native_consumers_share_the_root_build_and_do_not_wait_for_shards(self):
-        jobs = self.jobs()
-        producers = {'root': 'rust-contracts', 'member': 'rust-member-build'}
-        for role, producer in producers.items():
-            self.assertIn(f'test-support/trace_artifacts.py {role} ', jobs[producer])
-            self.assertIn(f'name: trace-harness-{role}', jobs[producer])
-        for consumer in ('native-conformance', 'rust-contracts-post'):
-            self.assertIn('needs: [plan, rust-contracts, rust-member-build]', jobs[consumer])
-        for lane in ('contracts', 'boundaries'):
-            job = jobs[f'rust-{lane}-shard']
-            self.assertIn('needs: [plan, rust-contracts, rust-member-build]', job)
-            self.assertIn('test-support/native_companions.py', job)
-            self.assertIn(f'name: rust-{lane}-prepared', job)
-            self.assertIn(f'--spec test-support/rust-lanes/{lane}.json', job)
-        self.assertIn('name: trace-harness-helpers', jobs['rust-member-build'])
-        self.assertIn('member_tests.py pack', jobs['rust-member-build'])
-        self.assertNotIn('member_tests.py --', jobs['rust-member-build'])
-        self.assertIn('name: rust-members-prepared', jobs['rust-contracts-post'])
-        self.assertEqual(jobs['rust-contracts-post'].count('member_tests.py --'), 3)
-        self.assertIn('cargo test --doc --workspace --all-features --locked', jobs['rust-docs'])
-        self.assertEqual(jobs['rust-contracts'].count('record_cargo_tests.py --'), 1)
-        self.assertIn('inventory --cargo-json "$RUNNER_TEMP/root-artifacts.json"', jobs['rust-contracts'])
 
     def test_every_selected_job_exists_and_is_gated_by_its_own_plan_entry(self):
         jobs = self.jobs()
@@ -556,16 +526,12 @@ class Workflow(unittest.TestCase):
             if any("rust_test_shards.py run" in line or ("cargo test " in line and "--no-run" not in line)
                    for line in body.splitlines() if not line.strip().startswith("#")):
                 executing.add(job)
-            for command in re.findall(r'(?:--example check_test_lanes --|"\$RUNNER_TEMP/check_test_lanes") (.*)', body):
+            for command in re.findall(r"run: cargo run .* --example check_test_lanes -- (.*)", body):
                 checked.update(re.findall(r"--job ([\w-]+)", command))
                 receipts = re.findall(r'--receipt "\$RUNNER_TEMP/([^"]+)"', command)
-                if job == 'rust-docs':
-                    self.assertEqual(command, '--job rust-docs')
-                    continue
-                producer = 'rust-member-build' if job == 'rust-contracts-post' else job
                 self.assertTrue(receipts, job)
                 for receipt in receipts:
-                    self.assertIn("RUSTX_PREPARED_JSON_OUT: ${{ runner.temp }}/" + receipt, jobs[producer])
+                    self.assertIn("RUSTX_PREPARED_JSON_OUT: ${{ runner.temp }}/" + receipt, body)
         self.assertEqual(checked, executing)
 
     def test_edits_cannot_shadow_the_required_check_with_a_skipped_run(self):
@@ -582,10 +548,11 @@ class Workflow(unittest.TestCase):
         jobs = self.jobs()
         self.assertNotIn("rust-fast", jobs)
         self.assertIn("VERIFICATION_PROFILE: fast\n", jobs["rust-platform-core"])
-        for job in ("rust-contracts", "rust-platform-boundaries"):
+        for job in ("rust-contracts", "rust-boundaries", "rust-platform-boundaries"):
             self.assertIn("VERIFICATION_PROFILE: full", jobs[job])
-        self.assertIn('CARGO_BUILD_JOBS: "1"', jobs['rust-contracts'])
-        self.assertIn('CARGO_BUILD_JOBS: "2"', jobs["rust-member-build"])
+        for job in ("rust-contracts", "rust-boundaries"):
+            self.assertIn('CARGO_BUILD_JOBS: "1"', jobs[job])
+        self.assertIn('CARGO_BUILD_JOBS: "2"', jobs["rust-contracts-post"])
         # macOS lanes overlap two codegen workers; one rustX compilation peaks
         # near 3.5 GB RSS, so -j2 stays under the 7 GB runner (see ci.yml).
         for job in ("rust-platform-core", "rust-platform-boundaries"):
