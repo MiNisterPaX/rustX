@@ -326,6 +326,10 @@ jobs:
           CARGO_BUILD_JOBS: "3"
         run: cargo test --all-features --locked --no-run --test contracts
       - name: Compile the large library test in isolation
+        env:
+          # The rustc frontend peaks near 15 GiB at any job count; each codegen job adds about 1.3 GiB.
+          # On 4 pinned cores, 2 jobs cut this build from 424s to 308s (3 jobs: 294s, 4 jobs: 283s).
+          CARGO_BUILD_JOBS: "2"
         run: cargo test --all-features --locked --no-run --lib
       - name: Finish root harnesses and stage the real executables
         env:
