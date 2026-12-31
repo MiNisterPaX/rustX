@@ -321,12 +321,22 @@ jobs:
           echo "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}"
           nproc
           awk '/MemAvailable|MemTotal/ {print}' /proc/meminfo
+          free -m; swapon --show
       - name: Compile the shared dependency graph and contracts target
         env:
           CARGO_BUILD_JOBS: "3"
         run: cargo test --all-features --locked --no-run --test contracts
       - name: Compile the large library test in isolation
-        run: cargo test --all-features --locked --no-run --lib
+        run: |
+          ( while :; do echo "$(date +%s) $(awk '/^(MemAvailable|SwapFree|SwapTotal):/ {printf "%s=%d ", $1, $2/1024}' /proc/meminfo)"; sleep 2; done ) > "$RUNNER_TEMP/mem.log" &
+          s=$!
+          rc=0; cargo test --all-features --locked --no-run --lib || rc=$?
+          kill $s
+          echo "min MemAvailable MiB: $(grep -o 'MemAvailable:=[0-9]*' "$RUNNER_TEMP/mem.log" | cut -d= -f2 | sort -n | head -1)"
+          echo "min SwapFree MiB: $(grep -o 'SwapFree:=[0-9]*' "$RUNNER_TEMP/mem.log" | cut -d= -f2 | sort -n | head -1)"
+          awk 'NR%15==1' "$RUNNER_TEMP/mem.log"
+          sudo dmesg | grep -i -E 'oom|killed process' || true
+          exit $rc
       - name: Finish root harnesses and stage the real executables
         env:
           CARGO_BUILD_JOBS: "2"
